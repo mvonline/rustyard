@@ -1,0 +1,4 @@
+name = "ruspring"
+repository = "https://github.com/mvonline/ruspring"
+alternatives_to = ["spring-cli", "start.spring.io"]
+category = "development"
