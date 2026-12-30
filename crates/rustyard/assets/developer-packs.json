@@ -1,0 +1,6 @@
+[
+  { "topic": "terminal", "apps": ["ripgrep", "bat", "fd"] },
+  { "topic": "git", "apps": ["difftastic", "prek", "git-cliff"] },
+  { "topic": "python", "apps": ["uv", "ruff", "pyrefly"] },
+  { "topic": "web", "apps": ["xh", "hurl", "jaq"] }
+]

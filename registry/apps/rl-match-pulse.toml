@@ -1,0 +1,18 @@
+name = "RL Match Pulse"
+repository = "https://github.com/crazyro6/rl-match-pulse"
+description = "Live Rocket League scoreboard, every player's rank and your MMR on a second screen or as an in-game overlay"
+icon = "https://raw.githubusercontent.com/crazyro6/rl-match-pulse/HEAD/src-tauri/icons/icon.png"
+alternatives_to = [
+  { name = "rocket-league-tracker", relation = "partial", notes = "Covers live ranks, MMR, match history, player profiles and an in-game overlay, without Overwolf. Missing: advice on which skills to improve. The overlay needs the game in borderless mode. Keep Rocket League Tracker if you use its performance analysis.", compared_on = "windows", checked = "2026-12-29" },
+  { name = "omnistats", relation = "partial", notes = "Covers live lobby ranks, MMR, match history, session stats, an in-game overlay and a second-screen view, with no account. Missing: replay saving, Ballchasing uploads, touch and goal maps, player notes, tournament reminders and Discord status. Keep OmniStats if you use those.", compared_on = "windows", checked = "2026-12-29" },
+  { name = "bakkesmod", relation = "partial", notes = "Covers what rank and session plugins showed: live ranks, MMR and session stats in an overlay, online matches included. Missing: everything else, such as training and replay tools, item mods and plugins. Keep BakkesMod for those, in the modes it still supports.", compared_on = "windows", checked = "2026-12-29" },
+]
+category = "games"
+unofficial = "Rocket League"
+gui = true
+keywords = ["stats", "tracker", "dashboard", "match history", "session", "esports", "gaming", "video game"]
+
+[install.windows]
+type = "exe"
+asset_pattern = "RL-Match-Pulse-setup.exe"
+arches = ["x86_64"]

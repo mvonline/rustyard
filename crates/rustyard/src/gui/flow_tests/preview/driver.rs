@@ -6,6 +6,7 @@ use iced_runtime::Action as Effect;
 fn state(app: &Rustyard, screen: &str) -> Value {
     let count = match screen {
         "settings" => LanguageChoice::ALL.len(),
+        "recommendations" => app.missing_tools().len(),
         "search" | "empty" => app.found(1).0,
         "card" => usize::from(app.detail.is_some()),
         "updates" => app.pending.len(),
@@ -14,7 +15,7 @@ fn state(app: &Rustyard, screen: &str) -> Value {
             Some(Dialog::Install { plans, .. }) => plans.len(),
             _ => 0,
         },
-        "apps" => app.installed_shown().len(),
+        "apps" | "path-conflicts" => app.installed_shown().len(),
         "oxidize" => app.visible_programs().count(),
         "port" => 0,
         "browse" => app.browsed().0.len(),
@@ -23,6 +24,25 @@ fn state(app: &Rustyard, screen: &str) -> Value {
     json!({"screen":screen,"language":app.config.language,"locale":app.locale().code(),
         "system":app.system_locale.code(),"query":app.query,"card":app.detail,
         "count":count,"catalog":app.index.generated_at})
+}
+
+fn preview_sizes(receipts: &[Receipt]) -> install::storage::Sizes {
+    let mut sizes = install::storage::Sizes::default();
+    let managed = receipts.iter().filter(|r| matches!(r.method, Method::Managed { .. }));
+    for (r, bytes) in managed.zip([4_800_000, 3_900_000].into_iter().cycle()) {
+        sizes
+            .by_app
+            .insert(r.id.clone(), install::storage::Size { bytes, partial: false });
+        sizes.total.bytes += bytes;
+    }
+    sizes
+}
+
+#[test]
+fn the_storage_preview_counts_only_the_apps_in_the_fixture() {
+    let sizes = preview_sizes(&[receipt("fd", &[])]);
+    assert_eq!(sizes.by_app.len(), 1);
+    assert_eq!(sizes.total, sizes.by_app["fd"]);
 }
 
 impl Run {
@@ -141,7 +161,10 @@ impl Run {
             Message::Tick(_) if source == "fixture" => "Tick",
             Message::Nav(_) => "Nav",
             Message::SetTheme(_) => "SetTheme",
+            Message::PauseAutoUpdates(_) if app.config.auto_update.is_empty() => "PauseAutoUpdates",
             Message::Back => "Back",
+            Message::ToggleShortcuts => "ToggleShortcuts",
+            Message::Escape => "Escape",
             Message::ToggleTech => "ToggleTech",
             Message::ToggleCategories => "ToggleCategories",
             Message::Category(_) => "Category",
@@ -151,12 +174,28 @@ impl Run {
             Message::More => "More",
             Message::ToggleFeatures => "ToggleFeatures",
             Message::Feature(_) => "Feature",
+            Message::ShowPack(_) => "ShowPack",
+            Message::PickTool(..) => "PickTool",
+            Message::ReviewPack => {
+                let ids = app.picked_tools();
+                let plans = ids.iter().map(|id| Ok(plan(id, Format::Zip))).collect();
+                return self.send(app, Message::PlansReady(ids, plans, Intent::Pack, None));
+            }
             Message::Need(_) => "Need",
             Message::ClearNeeds => "ClearNeeds",
             Message::IncludeUnknown(_) => "IncludeUnknown",
             Message::Query(_) => "Query",
+            Message::HideSuggestions => "HideSuggestions",
             Message::HideProgram(_) => "HideProgram",
             Message::ShowHiddenPrograms => "ShowHiddenPrograms",
+            Message::MeasureStorage => {
+                let request = app.storage.start().ok_or("already measuring")?;
+                let sizes = preview_sizes(&app.receipts);
+                self.log(json!({"source":source,"message":"MeasureStorage"}))?;
+                return self.send(app, Message::StorageMeasured(request, sizes));
+            }
+            Message::StorageMeasured(..) if source == "fixture" => "StorageMeasured",
+            Message::LargestFirst(_) => "LargestFirst",
             Message::LanguageMenu(_) => "LanguageMenu",
             Message::SetLanguage(_) => "SetLanguage",
             Message::Cancel => "Cancel",
@@ -219,6 +258,7 @@ impl Run {
             let node = self.layout(&mut view, self.size);
             for event in events {
                 self.log(json!({"event":format!("{event:?}"),"point":[at.x,at.y]}))?;
+                let mut shell = Shell::new(&mut messages);
                 view.as_widget_mut().update(
                     &mut self.tree,
                     &event,
@@ -226,13 +266,15 @@ impl Run {
                     mouse::Cursor::Available(at),
                     &self.renderer,
                     &mut clipboard::Null,
-                    &mut Shell::new(&mut messages),
+                    &mut shell,
                     &Rectangle::with_size(self.size),
                 );
-                if app.language_menu.is_some()
-                    && let Some(message) = language_menu::shortcut(event)
+                if app.language_menu.is_some() && !app.modal() {
+                    messages.extend(language_menu::shortcut(event));
+                } else if !shell.is_event_captured()
+                    && let Event::Keyboard(key) = event
                 {
-                    messages.push(message);
+                    messages.extend(shortcut(key));
                 }
             }
         }

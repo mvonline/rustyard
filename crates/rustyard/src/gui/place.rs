@@ -85,19 +85,18 @@ pub fn current(before: Option<WindowPlace>) -> Task<WindowPlace> {
 }
 
 #[cfg(not(windows))]
-pub fn restore<T: Send + 'static>(_: Option<WindowPlace>) -> Task<T> {
+pub fn restore(_: Option<WindowPlace>) -> Task<bool> {
     Task::none()
 }
 
 #[cfg(windows)]
-pub fn restore<T: Send + 'static>(saved: Option<WindowPlace>) -> Task<T> {
+pub fn restore(saved: Option<WindowPlace>) -> Task<bool> {
     window::latest().and_then(move |id| {
         let maximize = match saved {
             Some(place) if place.maximized => window::maximize(id, true),
             _ => Task::none(),
         };
-        window::run(id, move |w| desktop::place(w, saved))
-            .discard()
+        window::run(id, move |w| desktop::restore(w, saved))
             .chain(window::set_mode(id, window::Mode::Windowed))
             .chain(maximize)
     })
@@ -173,8 +172,13 @@ mod desktop {
         })
     }
 
-    pub fn place(window: &dyn Window, saved: Option<WindowPlace>) {
-        let Some(hwnd) = hwnd(window) else { return };
+    pub fn restore(window: &dyn Window, saved: Option<WindowPlace>) -> bool {
+        let Some(hwnd) = hwnd(window) else { return false };
+        place(hwnd, saved);
+        chrome::native::install(hwnd)
+    }
+
+    fn place(hwnd: HWND, saved: Option<WindowPlace>) {
         let corner = saved.and_then(|s| s.corner_px);
         let monitor = match corner {
             Some((x, y)) => unsafe { MonitorFromPoint(POINT { x: x + 1, y: y + 1 }, MONITOR_DEFAULTTONEAREST) },

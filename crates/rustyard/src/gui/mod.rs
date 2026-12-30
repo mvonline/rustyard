@@ -12,16 +12,20 @@ mod library;
 mod needs;
 mod onboard;
 mod own;
+mod packs;
 mod pixels;
 mod place;
 mod progress;
+mod recommendations;
 mod settings;
 #[cfg(windows)]
 pub mod setup;
+mod shortcuts;
 mod sidebar;
 mod smooth;
 mod style;
 mod takeover;
+mod tool_picker;
 #[cfg(test)]
 mod visual;
 
@@ -87,11 +91,12 @@ fn shortcut(event: iced::keyboard::Event) -> Option<Message> {
         return None;
     };
     match key.as_ref() {
+        Key::Named(iced::keyboard::key::Named::F1) if !repeat && modifiers.is_empty() => Some(Message::ToggleShortcuts),
         Key::Named(iced::keyboard::key::Named::Escape) if !repeat => Some(Message::Escape),
         Key::Named(iced::keyboard::key::Named::ArrowLeft) if modifiers.alt() && !repeat => Some(Message::Back),
-        Key::Character("[") if modifiers.command() && !repeat => Some(Message::Back),
-        Key::Character("/") if !modifiers.command() => Some(Message::FocusSearch),
-        Key::Character("f" | "k") if modifiers.command() => Some(Message::FocusSearch),
+        Key::Character(shortcuts::BACK) if modifiers.command() && !repeat => Some(Message::Back),
+        Key::Character(shortcuts::SLASH) if !modifiers.command() => Some(Message::FocusSearch),
+        Key::Character(key) if modifiers.command() && shortcuts::FIND.contains(&key) => Some(Message::FocusSearch),
         _ => None,
     }
 }
@@ -133,15 +138,17 @@ enum Page {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Intent {
     Copy,
+    Pack,
     Replace,
     Update,
 }
 
 #[derive(Debug, Clone)]
 enum Dialog {
+    Shortcuts,
     Install {
         plans: Vec<Plan>,
-        update: bool,
+        intent: Intent,
         add_path: bool,
         choices: Option<Choices>,
         blocked: Option<String>,
@@ -215,15 +222,24 @@ enum Message {
     FilterSearch(SearchFilters),
     ToggleCategories,
     Feature(Option<usize>),
+    ShowPack(usize),
+    PickTool(String, bool),
+    ReviewPack,
     More,
     Resized(f32),
     AutoUpdate(String, bool),
+    PauseAutoUpdates(bool),
+    AutoUpdateTimer,
     AutoPlans(Vec<String>, Vec<Result<Plan, String>>),
     Nav(Page),
     Query(String),
     FocusSearch,
+    ToggleShortcuts,
     Escape,
     FilterInstalled(String),
+    MeasureStorage,
+    StorageMeasured(u64, install::storage::Sizes),
+    LargestFirst(bool),
     Category(Option<String>),
     Language(String),
     Need(String),
@@ -272,6 +288,7 @@ enum Message {
     Scanned(Vec<Found>),
     Present(Vec<oxidize::Present>),
     Pick(String, bool),
+    HideSuggestions,
     HideProgram(String),
     ShowHiddenPrograms,
     SetTheme(ThemeChoice),
@@ -295,10 +312,13 @@ enum Message {
     StartMenuDone(Result<Own, String>),
     AddPath,
     PathAdded(Result<String, String>),
+    CheckPath,
+    PathChecked(Instant, library::PathResult),
     SystemTheme(Mode),
     Dismiss,
     Nothing,
     Window(chrome::Op),
+    NativeFrame(bool),
     Icons(Vec<(String, img::Handle)>),
     IconsLoaded,
     Progress(String, Progress),
@@ -317,12 +337,14 @@ struct Rustyard {
     index: Arc<Index>,
     receipts: Vec<Receipt>,
     page: Page,
+    suggestions_hidden: bool,
     detail: Option<String>,
     query: String,
     searched: std::cell::RefCell<Option<Searched>>,
     offered: std::cell::RefCell<Option<Offered>>,
     browsed: std::cell::RefCell<Option<Browsed>>,
     installed_query: String,
+    storage: library::Storage,
     category: Option<String>,
     section: String,
     released_at: std::cell::Cell<f32>,
@@ -340,11 +362,13 @@ struct Rustyard {
     still_open: Vec<StillOpen>,
     syncing: bool,
     auto_updated: bool,
+    pause_left: Option<Duration>,
     sync_status: SyncStatus,
     found: Option<Vec<Found>>,
     present: Vec<oxidize::Present>,
     picked: BTreeSet<String>,
     path_status: Option<String>,
+    path_check: library::PathCheck,
     start_menu: Option<Own>,
     own_update: OwnUpdate,
     own_run: Option<own::OwnRun>,
@@ -358,6 +382,7 @@ struct Rustyard {
     shown: usize,
     width: f32,
     place: Option<WindowPlace>,
+    native_frame: bool,
     run: Option<Run>,
     runs: u64,
     now: std::time::Instant,
@@ -373,6 +398,7 @@ struct Rustyard {
     search_filters: SearchFilters,
     categories_open: bool,
     featured: usize,
+    pack: Option<tool_picker::Selection>,
 }
 
 struct StillOpen {
@@ -452,6 +478,10 @@ fn ambient_ticks() -> impl iced::futures::Stream<Item = Message> {
 
 fn feature_ticks() -> impl iced::futures::Stream<Item = Message> {
     pulses(FEATURE_TIME, || Message::Feature(None))
+}
+
+fn auto_update_ticks() -> impl iced::futures::Stream<Item = Message> {
+    pulses(Duration::from_secs(1), || Message::AutoUpdateTimer)
 }
 
 const RECHECK: std::time::Duration = std::time::Duration::from_secs(60 * 60);
@@ -957,7 +987,10 @@ impl Rustyard {
     }
 
     fn boot_with_locale(paths: Paths, system_locale: Locale) -> (Self, Task<Message>) {
-        let (config, notice) = Config::load_noting(&paths);
+        let (mut config, notice) = Config::load_noting(&paths);
+        if config.auto_update_pause_left().is_none() {
+            config.auto_update_paused_until = None;
+        }
         let host = Host::detect().unwrap_or_else(|| {
             let platform = rustyard_core::platform::Platform {
                 os: Os::Linux,
@@ -1010,7 +1043,7 @@ impl Rustyard {
             Task::done(Message::Recheck),
             Task::done(Message::Scan),
             state.load_icons(),
-            place::restore(place),
+            place::restore(place).map(Message::NativeFrame),
         ]);
         (state, tasks)
     }
@@ -1033,11 +1066,13 @@ impl Rustyard {
             managed: None,
             homebrew_offer: None,
             paths,
+            pause_left: config.auto_update_pause_left(),
             config,
             host,
             index,
             receipts,
             page: Page::Discover,
+            suggestions_hidden: false,
             detail: None,
             language_menu: None,
             query: String::new(),
@@ -1045,6 +1080,7 @@ impl Rustyard {
             offered: std::cell::RefCell::new(None),
             browsed: std::cell::RefCell::new(None),
             installed_query: String::new(),
+            storage: library::Storage::default(),
             category: None,
             section: String::new(),
             released_at: std::cell::Cell::new(0.0),
@@ -1066,12 +1102,14 @@ impl Rustyard {
             present: Vec::new(),
             picked: BTreeSet::new(),
             path_status: None,
+            path_check: library::PathCheck::Idle,
             icons: HashMap::new(),
             icon_loads: 0,
             pending: Vec::new(),
             shown: PAGE,
             width: place.map_or(chrome::SIZE, |p| p.normal_size).width,
             place,
+            native_frame: false,
             run: None,
             runs: 0,
             now: std::time::Instant::now(),
@@ -1087,6 +1125,7 @@ impl Rustyard {
             search_filters: SearchFilters::default(),
             categories_open: false,
             featured: 0,
+            pack: None,
         }
     }
 
@@ -1105,6 +1144,11 @@ impl Rustyard {
                 iced::keyboard::listen().filter_map(shortcut)
             },
             iced::event::listen_with(mouse_shortcut),
+            if self.config.auto_update_paused_until.is_some() {
+                iced::Subscription::run(auto_update_ticks)
+            } else {
+                iced::Subscription::none()
+            },
             if moving {
                 iced::window::frames().map(Message::Tick)
             } else if ambient {
@@ -1237,6 +1281,7 @@ impl Rustyard {
     }
 
     fn refresh_updates(&mut self) {
+        self.path_check = library::PathCheck::Idle;
         self.pending = install::updates(&self.index, &self.receipts);
     }
 
@@ -1432,6 +1477,9 @@ impl Rustyard {
             _ => None,
         };
         if let Some(modal) = modal {
+            if matches!(self.dialog, Some(Dialog::Shortcuts)) {
+                layers = layers.push(Element::new(shortcuts::BlockInput));
+            }
             let dialog = container(modal).padding(24).max_width(580).style(style::panel);
             #[cfg(test)]
             let dialog = dialog.id(visual::DIALOG);
@@ -1444,7 +1492,11 @@ impl Rustyard {
                     .style(style::backdrop),
             ));
         }
-        chrome::frame(layers.into())
+        if self.native_frame {
+            layers.into()
+        } else {
+            chrome::frame(layers.into())
+        }
     }
 }
 

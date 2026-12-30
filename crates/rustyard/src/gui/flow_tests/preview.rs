@@ -50,7 +50,7 @@ struct Options {
     #[arg(
         long,
         requires = "screen",
-        help = "Repeat to interact after a frame: click:LABEL, at:X,Y, scroll:PIXELS, back or cancel"
+        help = "Repeat to interact after a frame: click:LABEL, at:X,Y, scroll:PIXELS, f1, escape, back or cancel"
     )]
     step: Vec<String>,
     #[arg(long, requires = "screen", value_name = "LABEL", value_parser = clap::builder::NonEmptyStringValueParser::new(), help = "Reveal and crop a label on the final screen")]
@@ -201,18 +201,7 @@ fn run() -> Result<(), String> {
         println!("{}", serde_json::to_string_pretty(&catalog).map_err(|e| e.to_string())?);
         return write_json(out.join("success.json"), &catalog);
     }
-    let mut runner = Run {
-        size: opts.size,
-        geometry: Geometry::default(),
-        opts,
-        doctor: doctor::Report::default(),
-        index,
-        renderer: visual::software_renderer(),
-        tree: Tree::empty(),
-        events: fs::File::create_new(out.join("events.jsonl")).map_err(|e| e.to_string())?,
-        frames: Vec::new(),
-        out,
-    };
+    let mut runner = Run::new(index, opts, out)?;
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| runner.execute())).unwrap_or_else(|e| {
         Err(e
             .downcast_ref::<String>()
@@ -238,6 +227,21 @@ fn run() -> Result<(), String> {
 }
 
 impl Run {
+    fn new(index: Arc<Index>, opts: Options, out: PathBuf) -> Result<Self, String> {
+        Ok(Self {
+            size: opts.size,
+            geometry: Geometry::default(),
+            opts,
+            doctor: doctor::Report::default(),
+            index,
+            renderer: visual::software_renderer(),
+            tree: Tree::empty(),
+            events: fs::File::create_new(out.join("events.jsonl")).map_err(|e| e.to_string())?,
+            frames: Vec::new(),
+            out,
+        })
+    }
+
     fn execute(&mut self) -> Result<(), String> {
         if self.opts.matrix != matches!(self.opts.scenario, Some(Scenario::All)) {
             return Err("use --scenario all and --matrix together".into());

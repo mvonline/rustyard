@@ -399,7 +399,7 @@ pub(super) fn seed(id: &str) -> u32 {
         .fold(2_166_136_261u32, |h, b| (h ^ u32::from(b)).wrapping_mul(16_777_619))
 }
 
-fn filter_button<'a>(
+pub(super) fn filter_button<'a>(
     t: I18n,
     label: impl text::IntoFragment<'a>,
     active: bool,
@@ -429,7 +429,10 @@ fn empty_search<'a>(t: I18n, query: &str) -> Element<'a, Message> {
 impl Rustyard {
     pub(super) fn action<'a>(&'a self, app: &'a App) -> Element<'a, Message> {
         let t = self.t();
-        let width = if matches!(t.locale(), Locale::Ja | Locale::Ru | Locale::Tr | Locale::Uk) {
+        let width = if matches!(
+            t.locale(),
+            Locale::Ja | Locale::Ru | Locale::Tr | Locale::Uk | Locale::Vi
+        ) {
             104
         } else {
             84
@@ -672,7 +675,10 @@ impl Rustyard {
             container(self.stars(app.meta.stars)).width(64).align_x(Alignment::End),
             container(self.action(app))
                 .width(
-                    if matches!(t.locale(), Locale::Ja | Locale::Ru | Locale::Tr | Locale::Uk) {
+                    if matches!(
+                        t.locale(),
+                        Locale::Ja | Locale::Ru | Locale::Tr | Locale::Uk | Locale::Vi
+                    ) {
                         104
                     } else {
                         96
@@ -890,7 +896,10 @@ impl Rustyard {
         .spacing(14)
         .align_y(Alignment::End);
         let cols = if self.page_width() > 860.0 { 4 } else { 2 };
-        let control_width = if matches!(t.locale(), Locale::Ja | Locale::Ru | Locale::Tr | Locale::Uk) {
+        let control_width = if matches!(
+            t.locale(),
+            Locale::Ja | Locale::Ru | Locale::Tr | Locale::Uk | Locale::Vi
+        ) {
             104
         } else {
             96
@@ -1084,12 +1093,14 @@ impl Rustyard {
             col = col.push(ask);
         }
         col = col.push(self.featured_view());
+        col = col.push(self.pack_suggestions());
         col = col.push(match self.found_shelf() {
             Some(shelf) => shelf,
             None => column![group_title(t, t.apps_popular_swaps()), self.swaps()]
                 .spacing(14)
                 .into(),
         });
+        col = col.push(self.developer_packs());
         let (cols, _) = self.columns();
         let cards: Vec<Element<'_, Message>> = self
             .popular()

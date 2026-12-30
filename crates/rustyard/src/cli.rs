@@ -10,7 +10,9 @@ use rustyard_core::receipts::{self, Method};
 use rustyard_core::registry::{self, Index};
 use rustyard_core::search::LicenseFamily;
 use rustyard_core::wording::{self, and_list};
-use rustyard_core::{Result, api, bail, oxidize, pathenv, replace, search, self_install, self_update, version};
+use rustyard_core::{
+    Result, api, bail, oxidize, pathenv, profile, replace, search, self_install, self_update, version,
+};
 use std::collections::BTreeSet;
 use std::io::{IsTerminal, Write};
 use std::sync::Mutex;
@@ -133,6 +135,11 @@ pub enum Command {
         /// Make the old name stop working instead of opening the new app.
         #[arg(long)]
         retire: bool,
+        #[arg(
+            long,
+            help = "Preview command and profile changes without installing or writing files."
+        )]
+        dry_run: bool,
         /// Do not ask for confirmation.
         #[arg(short, long)]
         yes: bool,
@@ -177,10 +184,26 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
+    #[command(about = "Check saved replacements and shell files without changing or running them.")]
+    CheckReplacements,
     /// Find software on this computer that has a Rust alternative.
     Oxidize,
-    /// Download the latest registry.
-    Sync,
+    #[command(about = "Print a portable TOML profile of Rustyard-managed apps and command choices.")]
+    Export,
+    #[command(about = "Refresh the registry before applying changes, or refresh it on its own.")]
+    Sync {
+        #[arg(long, value_name = "FILE", help = "Use a TOML profile created by rustyard export.")]
+        from: Option<std::path::PathBuf>,
+        #[arg(long, requires = "from", help = "List pending choices using only local data.")]
+        dry_run: bool,
+        #[arg(
+            short,
+            long,
+            requires = "from",
+            help = "Approve the listed changes without prompting."
+        )]
+        yes: bool,
+    },
     /// Show where programs are installed and whether that is on PATH.
     Path {
         /// Add the directory to your PATH.
@@ -339,12 +362,21 @@ pub(crate) struct Ctx {
 }
 
 impl Ctx {
-    fn new() -> Result<Ctx> {
-        Ctx::with_paths(Paths::detect()?)
+    fn new(dry_run: bool) -> Result<Ctx> {
+        let paths = Paths::detect()?;
+        if !dry_run {
+            return Self::with_paths(paths);
+        }
+        let config = Config::read_only(&paths)?;
+        Self::configured(paths, config, None)
     }
 
     pub(crate) fn with_paths(paths: Paths) -> Result<Ctx> {
         let (config, notice) = Config::load_noting(&paths);
+        Self::configured(paths, config, notice)
+    }
+
+    fn configured(paths: Paths, config: Config, notice: Option<String>) -> Result<Ctx> {
         let host = Host::detect().ok_or_else(|| rustyard_core::Error::new("unsupported operating system"))?;
         let index = registry::load(&paths, &config.registry_url);
         Ok(Ctx {
@@ -354,6 +386,12 @@ impl Ctx {
             index,
             notice,
         })
+    }
+
+    fn for_profile() -> Result<Ctx> {
+        let paths = Paths::detect()?;
+        let config = Config::read_only(&paths)?;
+        Self::configured(paths, config, None)
     }
 
     pub(crate) fn sync(&mut self) {
@@ -645,18 +683,16 @@ fn present_here(ctx: &Ctx, app: &registry::App) -> Option<oxidize::Present> {
     found.present.into_iter().next()
 }
 
-fn install_one(ctx: &Ctx, id: &str, yes: bool, adopt: bool, verb: &str, then: &str) -> Result<bool> {
-    let app = ctx.app(id)?;
-    let installed = receipts::load(&ctx.paths, app.id());
+fn plan_install(ctx: &Ctx, app: &registry::App, installed: Option<receipts::Receipt>) -> Result<Plan> {
     let ask = |m: Manager, pkg: &str| {
         say!(
             "Asking {} whether {} is installed already…",
             m.label(),
             app.manifest.name
         );
-        m.has_installed(pkg)
+        m.matching_copy(pkg)
     };
-    let mut plan = install::plan_for_asking(
+    let mut plan = install::plan_for_checking(
         app,
         &ctx.host,
         &ctx.config,
@@ -671,6 +707,14 @@ fn install_one(ctx: &Ctx, id: &str, yes: bool, adopt: bool, verb: &str, then: &s
     {
         plan = install::adopt(app, &here, &ctx.index.blocked)?;
     }
+    Ok(plan)
+}
+
+fn install_one(ctx: &Ctx, id: &str, yes: bool, adopt: bool, verb: &str, then: &str) -> Result<bool> {
+    let app = ctx.app(id)?;
+    let installed = receipts::load(&ctx.paths, app.id());
+    let new = installed.is_none();
+    let plan = plan_install(ctx, app, installed)?;
     if adopt && !ctx.config.use_package_managers && !plan.adopts() {
         bail!(
             "\"Use package managers on this computer\" is off, so Rustyard does not look for a copy of {} that one installed. Turn it on in the app's settings, or set `use_package_managers = true` in {}.",
@@ -681,21 +725,32 @@ fn install_one(ctx: &Ctx, id: &str, yes: bool, adopt: bool, verb: &str, then: &s
     if yes && !adopt {
         refuse_unasked_adoption(&plan, then)?;
     }
+    install_planned(ctx, app, &plan, new, verb, || approve(app, &plan, yes, verb))
+}
+
+fn install_planned(
+    ctx: &Ctx,
+    app: &registry::App,
+    plan: &Plan,
+    new: bool,
+    verb: &str,
+    ask: impl FnOnce() -> Result<bool>,
+) -> Result<bool> {
     if let Some(n) = ctx.index.language_note(app) {
         say!("{n}");
     }
-    if !approve(app, &plan, yes, verb)? {
+    if !ask()? {
         return Ok(false);
     }
     let done = install::execute(
-        &plan,
+        plan,
         app,
         &ctx.host,
         &ctx.paths,
         install::Console::Terminal,
         &mut progress,
     )?;
-    say_installed(ctx, &plan, done, installed.is_none(), verb);
+    say_installed(ctx, plan, done, new, verb);
     Ok(true)
 }
 
@@ -805,21 +860,156 @@ fn ask_for_a_star(ctx: &Ctx) {
     }
 }
 
+fn confirm_profile_install(ctx: &Ctx, id: &str, ask: impl FnOnce() -> Result<bool>) -> Result<bool> {
+    if !ask()? {
+        warn!("Skipped {id} and its command choices.");
+        return Ok(false);
+    }
+    if profile::installed(&ctx.paths)?.iter().any(|r| r.id == id) {
+        bail!("{id} was installed while applying the profile. Run the command again.");
+    }
+    Ok(true)
+}
+
+fn sync_profile(
+    ctx: &mut Ctx,
+    path: &std::path::Path,
+    dry_run: bool,
+    yes: bool,
+    refresh: impl FnOnce(&mut Ctx),
+) -> Result<()> {
+    use std::io::Read;
+    const LIMIT: u64 = 1024 * 1024;
+
+    let read_error = |err| rustyard_core::Error::new(format!("could not read profile {}: {err}", path.display()));
+    if !path.metadata().map_err(read_error)?.is_file() {
+        bail!("expected a regular profile file");
+    }
+    let file = std::fs::File::open(path).map_err(read_error)?;
+    if !file.metadata().map_err(read_error)?.is_file() {
+        bail!("expected a regular profile file");
+    }
+    let mut bytes = Vec::new();
+    file.take(LIMIT + 1).read_to_end(&mut bytes).map_err(read_error)?;
+    if bytes.len() as u64 > LIMIT {
+        bail!("expected a profile file of at most 1 MiB");
+    }
+    let profile = profile::Profile::read(&bytes)?;
+    if !dry_run {
+        if !yes && !std::io::stdin().is_terminal() {
+            bail!("Refusing to apply a profile without confirmation; pass --yes.");
+        }
+        profile::installed(&ctx.paths)?;
+        refresh(ctx);
+    }
+    let mut plan = profile::changes(&ctx.index, &profile::installed(&ctx.paths)?, profile)?;
+    if plan.is_empty() {
+        say!("The requested apps and command choices are already recorded.");
+    }
+    plan.for_each_install(
+        |id| {
+            let app = ctx.app(id)?;
+            if dry_run {
+                Plan::for_profile(app, &ctx.host, &ctx.config, &ctx.index.blocked)
+            } else {
+                plan_install(ctx, app, None)
+            }
+        },
+        |install| {
+            let id = &install.id;
+            if dry_run {
+                say!("Would install {id}.");
+                return Ok(true);
+            }
+            let app = ctx.app(id)?;
+            install_planned(ctx, app, install, true, "Install", || {
+                confirm_profile_install(ctx, id, || approve(app, install, yes, "Install"))
+            })
+        },
+    )?;
+    if dry_run && !plan.install.is_empty() {
+        say!("Package availability and existing installations are checked when you apply the profile.");
+    }
+    for (id, mode, names) in plan.replacements {
+        let app = ctx.app(&id)?;
+        let old = names.join(", ");
+        let change = match mode {
+            replace::Mode::Redirect => format!("make {old} open {id}"),
+            replace::Mode::Retire => format!("retire {old} in favor of {id}"),
+        };
+        for inc in &ctx.index.incumbents {
+            if inc.commands.iter().any(|c| names.contains(c))
+                && let Some(alt) = app.alternative_to(inc)
+                && (alt.relation() == Relation::Partial || alt.notes().is_some())
+            {
+                say!("  {}: {}", inc.name, alt.notes().unwrap_or("partial replacement"));
+            }
+        }
+        if dry_run {
+            say!("Would {change}.");
+        } else if confirm(&format!("Do you want to {change}?"), yes)? {
+            say!("{}", profile::apply(&ctx.index, &ctx.paths, app, &names, mode)?.said);
+        }
+    }
+    if replace::behind(&ctx.paths) {
+        warn!("The generated shell files differ from the saved choices. Run `rustyard list` to refresh them.");
+    }
+    Ok(())
+}
+
 pub fn run(cmd: Command) -> Result<()> {
+    if let Command::Export = cmd {
+        let ctx = Ctx::for_profile()?;
+        let (text, skipped, stale) = profile::export(&ctx.index, &profile::installed(&ctx.paths)?)?;
+        if skipped != 0 {
+            let noun = if skipped == 1 { "entry" } else { "entries" };
+            warn!("Skipped {skipped} {noun} (system installer, external, blocked or unlisted).");
+        }
+        if stale != 0 {
+            let noun = if stale == 1 { "command" } else { "commands" };
+            warn!("Skipped {stale} {noun} no longer listed by the registry.");
+        }
+        std::io::stdout().write_all(text.as_bytes())?;
+        return Ok(());
+    }
+    if let Command::Sync {
+        from: Some(file),
+        dry_run,
+        yes,
+    } = cmd
+    {
+        return sync_profile(&mut Ctx::for_profile()?, &file, dry_run, yes, Ctx::sync);
+    }
     let cmd = match cmd {
+        Command::CheckReplacements => {
+            let (rows, profiles) = replace::check(&Paths::detect()?)?;
+            if rows.is_empty() {
+                say!("No saved command replacements.");
+            } else {
+                for row in rows {
+                    say!("{row}");
+                }
+                say!("The saved choices match the generated files. No shell or app was run.");
+            }
+            if profiles == 0 {
+                say!("No shell profiles checked.");
+            }
+            return Ok(());
+        }
         Command::SelfCmd(s) => return run_self(s),
         Command::Path { conflicts: true, .. } => return report_path_conflicts(),
         cmd => cmd,
     };
-    let mut ctx = Ctx::new()?;
+    let dry_run = matches!(cmd, Command::Replace { dry_run: true, .. });
+    let mut ctx = Ctx::new(dry_run)?;
     if let Some(notice) = ctx.notice.as_ref().filter(|_| !matches!(cmd, Command::Mcp)) {
         warn!("warning: {notice}");
     }
-    if replace::behind(&ctx.paths) {
+    if !dry_run && replace::behind(&ctx.paths) {
         let _ = replace::sync(&ctx.paths);
     }
     match cmd {
-        Command::Gui | Command::SelfCmd(_) => unreachable!(),
+        Command::Gui | Command::SelfCmd(_) | Command::CheckReplacements => unreachable!(),
         Command::Mcp => return crate::mcp::serve(ctx),
         Command::Search {
             query,
@@ -1062,8 +1252,10 @@ pub fn run(cmd: Command) -> Result<()> {
             }
             install_one(&ctx, &id, yes, adopt, "Install", "")?;
         }
-        Command::Replace { app, retire, yes } => {
-            ctx.sync();
+        Command::Replace { app, retire, yes, .. } => {
+            if !dry_run {
+                ctx.sync();
+            }
             let app = ctx.app(&app)?;
             let found = oxidize::scan(&ctx.index);
             let matches: Vec<_> = found
@@ -1073,7 +1265,10 @@ pub fn run(cmd: Command) -> Result<()> {
                     Some((f, *rel, *note))
                 })
                 .collect();
-            let names = replace::names(matches.iter().map(|(f, rel, _)| (*rel, f.commands.as_slice())));
+            let mut names = replace::names(matches.iter().map(|(f, rel, _)| (*rel, f.commands.as_slice())));
+            if dry_run {
+                names.retain(|c| rustyard_core::manifest::is_valid_binary(c));
+            }
             if names.is_empty() {
                 bail!(
                     "nothing {} replaces was found on this computer. Use `rustyard install {}`.",
@@ -1082,7 +1277,7 @@ pub fn run(cmd: Command) -> Result<()> {
                 );
             }
             let old = names.join(", ");
-            if receipts::load(&ctx.paths, app.id()).is_none() {
+            if !dry_run && receipts::load(&ctx.paths, app.id()).is_none() {
                 let own = ctx.paths.receipts.join(format!("{}.toml", app.id()));
                 if receipts::unreadable(&ctx.paths).iter().any(|f| *f != own) {
                     replace::refuse_while_unreadable(&ctx.paths)?;
@@ -1118,6 +1313,21 @@ pub fn run(cmd: Command) -> Result<()> {
                     format!("Make {old} open {} in your terminals?", app.manifest.name),
                 )
             };
+            if dry_run {
+                let lines = replace::preview(&ctx.paths, app, &names, mode)?;
+                say!("Preview from the local registry. No files will be changed.");
+                if retire {
+                    say!("  {old} would stop working in new terminals.");
+                    say!("  Check your aliases and scripts that use the old command.");
+                } else {
+                    say!("  {old} would open {} in new terminals.", app.manifest.name);
+                    say!("  Check your aliases and scripts. The new program may take different options.");
+                }
+                for line in lines {
+                    say!("{line}");
+                }
+                return Ok(());
+            }
             say!(
                 "  The old program stays installed. Undo with `rustyard restore {}`.",
                 app.id()
@@ -1195,6 +1405,13 @@ pub fn run(cmd: Command) -> Result<()> {
         }
         Command::Update { auto: true, .. } => {
             ctx.sync();
+            if let Some(left) = ctx.config.auto_update_pause_left() {
+                say!(
+                    "Automatic updates are paused for another {} min.",
+                    left.as_secs().div_ceil(60)
+                );
+                return Ok(());
+            }
             let installed = receipts::load_all(&ctx.paths);
             let mut failed = Failed::default();
             let mut ready = Vec::new();
@@ -1406,7 +1623,8 @@ pub fn run(cmd: Command) -> Result<()> {
                 "\n`rustyard replace <app>` makes the old name open the new app; `rustyard install <app>` installs a copy next to it.\nThe old program is never removed."
             );
         }
-        Command::Sync => {
+        Command::Export | Command::Sync { from: Some(_), .. } => unreachable!(),
+        Command::Sync { from: None, .. } => {
             let refreshed = ctx.refresh();
             match &refreshed {
                 Ok(true) => say!("Registry updated ({} applications).", ctx.index.apps.len()),
@@ -1809,6 +2027,61 @@ pub(crate) mod tests {
             message.contains("one.toml") && message.contains("two.toml"),
             "{message}"
         );
+    }
+
+    #[test]
+    fn a_profile_preserves_an_install_completed_during_confirmation_and_its_commands() {
+        let dir = std::env::temp_dir().join(format!("rustyard-test-profile-prompt-{}", std::process::id()));
+        let paths = Paths {
+            isolated: true,
+            ..Paths::under(dir.clone())
+        };
+        std::fs::create_dir_all(&paths.receipts).unwrap();
+        let ctx = Ctx::with_paths(paths).unwrap();
+        let file = ctx.paths.receipts.join("ripgrep.toml");
+        let saved = "id = 'ripgrep'\nname = 'ripgrep'\nversion = '2'\nsource = 'test'\nverification = 'package-manager'\ninstalled_at = 2\n[method]\ntype = 'package'\nmanager = 'cargo'\npackage = 'ripgrep'\ninstalled_by = 'rustyard'\n";
+        let err = confirm_profile_install(&ctx, "ripgrep", || {
+            std::fs::write(&file, saved)?;
+            Ok(true)
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("was installed"), "{err}");
+        let other = ctx.paths.receipts.join("bat.toml");
+        for owner in ["grep", "GREP"] {
+            let claimed = saved.replace("ripgrep", "bat")
+                + &format!("\n[[replaces]]\ncommand = '{owner}'\nmode = 'retire'\nprogram = 'bat'\n");
+            std::fs::write(&other, &claimed).unwrap();
+            let app = ctx.app("ripgrep").unwrap();
+            let err =
+                profile::apply(&ctx.index, &ctx.paths, app, &["grep".into()], replace::Mode::Redirect).unwrap_err();
+            assert!(err.to_string().contains("away from bat"), "{err}");
+            assert_eq!(std::fs::read_to_string(&other).unwrap(), claimed);
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), saved);
+        }
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_profile_can_match_an_app_added_by_the_refresh() {
+        let dir = std::env::temp_dir().join(format!("rustyard-test-profile-{}", std::process::id()));
+        let paths = Paths {
+            isolated: true,
+            ..Paths::under(dir.clone())
+        };
+        std::fs::create_dir_all(&paths.receipts).unwrap();
+        let file = dir.join("work.toml");
+        std::fs::write(&file, "version = 1\n[[apps]]\nid = 'ripgrep'\n").unwrap();
+        std::fs::write(paths.receipts.join("ripgrep.toml"),
+            "id = 'ripgrep'\nname = 'ripgrep'\nversion = '1'\nsource = 'test'\nverification = 'package-manager'\ninstalled_at = 1\n[method]\ntype = 'package'\nmanager = 'cargo'\npackage = 'ripgrep'\ninstalled_by = 'rustyard'\n"
+        ).unwrap();
+        let mut ctx = Ctx::with_paths(paths).unwrap();
+        assert_eq!(profile::installed(&ctx.paths).unwrap()[0].id, "ripgrep");
+        let position = ctx.index.apps.iter().position(|a| a.id() == "ripgrep").unwrap();
+        let app = ctx.index.apps.remove(position);
+        let err = sync_profile(&mut ctx, &file, true, true, |_| panic!("preview refreshed")).unwrap_err();
+        assert!(err.to_string().contains("unknown app"), "{err}");
+        sync_profile(&mut ctx, &file, false, true, |ctx| ctx.index.apps.push(app)).unwrap();
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]

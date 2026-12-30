@@ -1,1 +1,9 @@
 .github/workflows/*.yml text eol=lf
+/crates/site-web/tests/search.mjs -linguist-detectable
+/flake.nix -linguist-detectable
+/link-worker/src/page.html -linguist-detectable
+/nix/package.nix -linguist-detectable
+/packaging/aur/PKGBUILD -linguist-detectable
+/site/install.ps1 -linguist-detectable
+/site/install.sh -linguist-detectable
+/site/theme.js -linguist-detectable

@@ -14,14 +14,24 @@ fn same_dir(a: &Path, b: &Path) -> bool {
     if cfg!(windows) { norm(a) == norm(b) } else { a == b }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ShadowedCommand {
     pub command: String,
     pub first: PathBuf,
     pub managed: PathBuf,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct PathReport {
+    pub checked: usize,
+    pub conflicts: Vec<ShadowedCommand>,
+}
+
 pub fn path_conflicts(paths: &Paths) -> Result<Vec<ShadowedCommand>> {
+    Ok(path_report(paths)?.conflicts)
+}
+
+pub fn path_report(paths: &Paths) -> Result<PathReport> {
     if !paths.bin.is_dir() {
         bail!("cannot check PATH conflicts: {} is missing", paths.bin.display());
     }
@@ -50,7 +60,10 @@ pub fn path_conflicts(paths: &Paths) -> Result<Vec<ShadowedCommand>> {
             }
         }
     }
-    let mut shadowed = Vec::new();
+    let mut report = PathReport {
+        checked: commands.len(),
+        conflicts: Vec::new(),
+    };
     for ((command, _), (_, managed)) in commands {
         let Some(first) = pkgmgr::which(&command) else {
             bail!(
@@ -60,7 +73,7 @@ pub fn path_conflicts(paths: &Paths) -> Result<Vec<ShadowedCommand>> {
         };
         match same_program(&first, &managed) {
             Some(true) => {}
-            Some(false) => shadowed.push(ShadowedCommand {
+            Some(false) => report.conflicts.push(ShadowedCommand {
                 command,
                 first,
                 managed,
@@ -72,7 +85,7 @@ pub fn path_conflicts(paths: &Paths) -> Result<Vec<ShadowedCommand>> {
             ),
         }
     }
-    Ok(shadowed)
+    Ok(report)
 }
 
 fn managed_command(paths: &Paths, exe: &Path, extensions: &[String]) -> Option<(String, usize)> {
@@ -113,7 +126,7 @@ fn same_program(a: &Path, b: &Path) -> Option<bool> {
 }
 
 #[cfg(windows)]
-fn file_id(path: &Path) -> Option<(u64, [u8; 16])> {
+pub(crate) fn file_id(path: &Path) -> Option<(u64, [u8; 16])> {
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
     use windows::Win32::Foundation::{ERROR_CANT_ACCESS_FILE, HANDLE};

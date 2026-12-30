@@ -945,22 +945,53 @@ fn an_install_stopped_before_its_receipt_is_finished_next_time() {
 fn tidies_what_interrupted_installs_left() {
     let dir = crate::archive::tests::temp_dir("tidy");
     let paths = Paths::under(dir.clone());
-    let now = receipts::now();
+    let now = 1_700_000_000;
     let stage = |name: String| {
         let d = paths.staging.join(name);
         fs::create_dir_all(d.join("dl")).unwrap();
         fs::write(d.join("dl").join("a.zip"), "x").unwrap();
         d
     };
-    let killed = stage(format!("tool-12-{}", now - 2 * 24 * 60 * 60));
-    let running = stage(format!("tool-13-{}", now - 60));
-    let other = stage("notes".into());
+    let old = now - 2 * 24 * 60 * 60;
+    let gone = [
+        stage(format!("tool-12-{old}")),
+        stage(format!("rustyard-12-{old}")),
+        stage(format!("my-tool-12-0-{old}")),
+        stage(format!("my-tool-12-2-{old}")),
+        stage(format!("{}-12-1-{old}", "a".repeat(64))),
+    ];
+    let keep = [
+        stage(format!("rustyard-13-{}", now - 60)),
+        stage(format!("my-tool-13-0-{}", now - 60)),
+        stage("notes".into()),
+        stage("notes-2026".into()),
+        stage("notes-2026-01".into()),
+        stage("backup-2026-04-01".into()),
+        stage("backup-1-20260401".into()),
+        stage("release-1-2".into()),
+        stage(format!("tool-0-{old}")),
+        stage(format!("tool-01-{old}")),
+        stage(format!("tool-0-0-{old}")),
+        stage(format!("tool-01-0-{old}")),
+        stage(format!("tool-12-00-{old}")),
+        stage(format!("tool-12-01-{old}")),
+        stage(format!("tool-4294967296-{old}")),
+        stage(format!("tool-4294967296-0-{old}")),
+        stage(format!("tool-12-4294967296-{old}")),
+        stage(format!("tool-12-0{old}")),
+        stage(format!("my-tool-copy-{old}")),
+        stage(format!("café-12-{old}")),
+        stage(format!("tool-+12-{old}")),
+        stage(format!("tool-12-+{old}")),
+    ];
+    let file = paths.staging.join(format!("tool-12-1-{old}"));
+    fs::write(&file, "keep").unwrap();
     let installer = |id: &str, age: u64| {
         let d = paths.downloads.join(id);
         fs::create_dir_all(&d).unwrap();
         let f = d.join("setup.msi");
         fs::write(&f, "x").unwrap();
-        let when = std::time::SystemTime::now() - std::time::Duration::from_secs(age);
+        let when = std::time::UNIX_EPOCH + std::time::Duration::from_secs(now - age);
         fs::File::options()
             .write(true)
             .open(&f)
@@ -972,8 +1003,13 @@ fn tidies_what_interrupted_installs_left() {
     let expired = installer("old", 8 * 24 * 60 * 60);
     let recent = installer("new", 24 * 60 * 60);
     tidy_at(&paths, now);
-    assert!(!killed.exists() && !expired.exists());
-    assert!(running.exists() && other.exists() && recent.exists());
+    assert!(!expired.exists() && recent.exists() && file.is_file());
+    for dir in gone {
+        assert!(!dir.exists(), "kept {}", dir.display());
+    }
+    for dir in keep {
+        assert!(dir.is_dir(), "removed {}", dir.display());
+    }
     fs::remove_dir_all(dir).ok();
 }
 
@@ -1063,8 +1099,109 @@ fn a_failed_test_here_is_a_note_and_nothing_more() {
 }
 
 #[test]
+fn cargo_leaves_builds_from_a_path_or_repository_alone() {
+    use crate::pkgmgr::cargo_copy;
+
+    let list = "tool v1.0.0:\n    tool\nother v2.0.0 (/tmp/other):\n    other\n";
+    assert_eq!(cargo_copy(list, "tool"), Ok(true));
+    assert_eq!(cargo_copy(list, "missing"), Ok(false));
+    for manager in [Manager::Cargo, Manager::CargoBinstall] {
+        let h = host(Os::Linux, &[manager]);
+        let mut app = packaged(&[]);
+        app.manifest.packages.insert("cargo".into(), "tool".into());
+        let planned = || plan_with(&app, &h, &with(manager), ALL).unwrap();
+        for source in [r"C:\src\tool", "https://example.org/tool#abc"] {
+            let local = format!("tool v2.0.0 ({source}):\n    tool\n");
+            let ask = |_: Manager, pkg: &str| cargo_copy(&local, pkg);
+            let e = adopting(planned(), &ask).unwrap_err();
+            assert!(e.to_string().contains("another source"), "{e}");
+            for job in [PackageJob::Install, PackageJob::Adopt, PackageJob::Update] {
+                let e = check_copy(job, "Tool", manager, || cargo_copy(&local, "tool")).unwrap_err();
+                assert!(e.to_string().contains("another source"), "{job:?}: {e}");
+            }
+        }
+        let published = |_: Manager, pkg: &str| cargo_copy(list, pkg);
+        assert!(adopting(planned(), &published).unwrap().adopts());
+        let missing = |_: Manager, pkg: &str| cargo_copy("", pkg);
+        assert_eq!(adopting(planned(), &missing).unwrap(), planned());
+        assert!(check_copy(PackageJob::Update, "Tool", manager, || published(manager, "tool")).is_ok());
+        assert!(check_copy(PackageJob::Update, "Tool", manager, || Ok(false)).is_ok());
+        let e = check_copy(PackageJob::Update, "Tool", manager, || Err(CopyError::TimedOut)).unwrap_err();
+        assert!(e.to_string().contains("gave no answer"), "{e}");
+    }
+}
+
+#[test]
+fn a_failed_cargo_listing_stops_installation_and_adoption() {
+    use PackageJob::{Adopt, Install, Update};
+
+    let mut app = packaged(&[]);
+    app.manifest.packages.insert("cargo".into(), "tool".into());
+    for manager in [Manager::Cargo, Manager::CargoBinstall] {
+        let host = host(Os::Linux, &[manager]);
+        let config = with(manager);
+        let old = plan_for_asking(&app, &host, &config, None, &[], &|_, _| Ok(true)).unwrap();
+        assert!(old.adopts());
+        for why in [CopyError::OtherSource, CopyError::Unavailable, CopyError::NoCargo] {
+            let standalone = manager == Manager::CargoBinstall && why == CopyError::NoCargo;
+            let plan = plan_for_checking(&app, &host, &config, None, &[], &|_, _| Err(why));
+            if standalone {
+                assert_eq!(via(&plan.unwrap()), Some((manager, "tool", false)));
+            } else {
+                assert!(plan.is_err(), "{manager:?} {why:?}");
+            }
+            for job in [Install, Adopt, Update] {
+                let result = check_copy(job, "Tool", manager, || Err(why));
+                assert_eq!(
+                    result.is_ok(),
+                    standalone && job != Adopt,
+                    "{manager:?} {job:?} {why:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn planning_an_update_or_a_pulled_install_does_not_ask_the_manager() {
+    let mut app = packaged(&[]);
+    app.manifest.packages.insert("cargo".into(), "tool".into());
+    let blocked = Block {
+        app: "tool".into(),
+        versions: vec!["2.0.0".into()],
+        sha256: vec![],
+        reason: "Pulled.".into(),
+        date: "2026-12-17".into(),
+    };
+    let _: Asks = &Manager::has_installed;
+    let _: CheckCopy = &Manager::matching_copy;
+    for manager in [Manager::Cargo, Manager::CargoBinstall, Manager::Apt] {
+        let h = host(Os::Linux, &[manager]);
+        let r = receipt(Method::Package {
+            manager,
+            package: "tool".into(),
+            installed_by: None,
+        });
+        let config = with(manager);
+        let pulled = std::slice::from_ref(&blocked);
+        let never = |_, _: &str| panic!("unexpected package query");
+        let e = plan_for_checking(&app, &h, &config, Some(&r), pulled, &never).unwrap_err();
+        assert!(e.to_string().contains("was pulled from Rustyard"), "{e}");
+        let update = plan_for_checking(&app, &h, &config, Some(&r), &[], &never).unwrap();
+        assert_eq!(via(&update), Some((manager, "tool", true)));
+        if manager == Manager::Apt {
+            assert!(check_copy(PackageJob::Update, "Tool", manager, || panic!()).is_ok());
+        } else {
+            let e = plan_for_checking(&app, &h, &config, None, pulled, &never).unwrap_err();
+            assert!(e.to_string().contains("was pulled from Rustyard"), "{e}");
+        }
+        assert!(plan_for_asking(&app, &h, &config, Some(&r), &[], &|_, _| panic!()).is_ok());
+    }
+}
+
+#[test]
 fn a_package_install_or_adoption_stops_when_its_manager_gives_no_answer() {
-    let no_answer = || Err(crate::pkgmgr::TimedOut);
+    let no_answer = || Err(crate::pkgmgr::TimedOut.into());
     for job in [PackageJob::Install, PackageJob::Adopt] {
         let e = check_copy(job, "Tool", Manager::Winget, no_answer)
             .unwrap_err()
@@ -1099,7 +1236,7 @@ fn a_plan_to_install_a_package_stops_when_its_manager_gives_no_answer() {
     let h = host(Os::Linux, &[Manager::Apt]);
     let planned = || plan_with(&packaged(&[]), &h, &with(Manager::Apt), ALL).unwrap();
 
-    let e = adopting(planned(), &|_, _| Err(crate::pkgmgr::TimedOut))
+    let e = adopting(planned(), &|_, _| Err(crate::pkgmgr::TimedOut.into()))
         .unwrap_err()
         .to_string();
     assert!(e.contains("APT gave no answer"), "{e}");

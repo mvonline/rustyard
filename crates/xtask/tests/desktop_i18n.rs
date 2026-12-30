@@ -49,6 +49,8 @@ impl Desktop {
             "title" => &[0, 1],
             "heading" | "empty" | "step" => &[1, 2],
             "hint" => &[2],
+            "shortcut_row" => &[0],
+            "keycap" => &[1],
             _ => return,
         };
         for &position in positions {
@@ -259,8 +261,20 @@ fn desktop_copy_uses_the_catalog() {
     check_module(Path::new("../rustyard/src/gui/mod.rs"), &mut report);
     assert!(
         report.is_empty(),
-        "\n{report}Use I18n with all six catalogs in crates/rustyard/locales. Pass data from the app or registry."
+        "\n{report}Use I18n with the catalogs in crates/rustyard/locales. Pass data from the app or registry."
     );
+}
+
+#[test]
+fn keyboard_shortcuts_require_translated_labels_and_key_names() {
+    let found = scan(
+        r#"fn guide() {
+        shortcut_row("Focus search".into(), keys);
+        keycap(t, "Esc");
+    }"#,
+    )
+    .findings;
+    assert_eq!(found, BTreeSet::from([(2, "Focus search".into()), (3, "Esc".into())]));
 }
 
 #[test]

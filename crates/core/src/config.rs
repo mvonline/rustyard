@@ -23,10 +23,19 @@ pub enum Locale {
     Ru,
     Tr,
     Uk,
+    Vi,
 }
 
 impl Locale {
-    pub const ALL: [Locale; 6] = [Locale::En, Locale::ZhCn, Locale::Ja, Locale::Ru, Locale::Tr, Locale::Uk];
+    pub const ALL: [Locale; 7] = [
+        Locale::En,
+        Locale::ZhCn,
+        Locale::Ja,
+        Locale::Ru,
+        Locale::Tr,
+        Locale::Uk,
+        Locale::Vi,
+    ];
 
     pub fn code(self) -> &'static str {
         match self {
@@ -36,6 +45,7 @@ impl Locale {
             Locale::Ru => "ru",
             Locale::Tr => "tr",
             Locale::Uk => "uk",
+            Locale::Vi => "vi",
         }
     }
 
@@ -47,6 +57,7 @@ impl Locale {
             Locale::Ru => "Русский",
             Locale::Tr => "Türkçe",
             Locale::Uk => "Українська",
+            Locale::Vi => "Tiếng Việt",
         }
     }
 
@@ -69,6 +80,7 @@ impl Locale {
             "ru" => Some(Locale::Ru),
             "tr" => Some(Locale::Tr),
             "uk" => Some(Locale::Uk),
+            "vi" => Some(Locale::Vi),
             "zh" => {
                 let traditional = parts.any(|p| matches!(p, "hant" | "tw" | "hk" | "mo"));
                 if traditional { None } else { Some(Locale::ZhCn) }
@@ -95,10 +107,12 @@ pub enum LanguageChoice {
     Tr,
     #[serde(rename = "uk")]
     Uk,
+    #[serde(rename = "vi")]
+    Vi,
 }
 
 impl LanguageChoice {
-    pub const ALL: [LanguageChoice; 7] = [
+    pub const ALL: [LanguageChoice; 8] = [
         LanguageChoice::System,
         LanguageChoice::En,
         LanguageChoice::ZhCn,
@@ -106,6 +120,7 @@ impl LanguageChoice {
         LanguageChoice::Ru,
         LanguageChoice::Tr,
         LanguageChoice::Uk,
+        LanguageChoice::Vi,
     ];
 
     pub fn resolve(self, system: Locale) -> Locale {
@@ -117,6 +132,7 @@ impl LanguageChoice {
             LanguageChoice::Ru => Locale::Ru,
             LanguageChoice::Tr => Locale::Tr,
             LanguageChoice::Uk => Locale::Uk,
+            LanguageChoice::Vi => Locale::Vi,
         }
     }
 
@@ -131,6 +147,7 @@ impl LanguageChoice {
             Locale::Ru => LanguageChoice::Ru,
             Locale::Tr => LanguageChoice::Tr,
             Locale::Uk => LanguageChoice::Uk,
+            Locale::Vi => LanguageChoice::Vi,
         })
     }
 }
@@ -161,6 +178,8 @@ pub struct Config {
     /// Off for every application unless the user turns it on.
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub auto_update: BTreeSet<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_update_paused_until: Option<u64>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub start_menu_answered: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -248,6 +267,7 @@ impl Default for Config {
             use_package_managers: true,
             install_with: None,
             auto_update: BTreeSet::new(),
+            auto_update_paused_until: None,
             start_menu_answered: false,
             star_asked: false,
             oxidize_seen: false,
@@ -258,6 +278,11 @@ impl Default for Config {
 }
 
 impl Config {
+    pub fn auto_update_pause_left(&self) -> Option<std::time::Duration> {
+        let seconds = self.auto_update_paused_until?.checked_sub(crate::policy::now_secs())?;
+        (seconds > 0).then_some(std::time::Duration::from_secs(seconds))
+    }
+
     pub fn load(paths: &Paths) -> Config {
         Config::load_noting(paths).0
     }
@@ -300,6 +325,16 @@ impl Config {
                 );
                 (Config::unsaved(Why::NotKept), Some(note))
             }
+        }
+    }
+
+    pub fn read_only(paths: &Paths) -> Result<Config> {
+        let file = &paths.config_file;
+        match std::fs::read_to_string(file) {
+            Ok(text) => toml::from_str(&text)
+                .map_err(|_| crate::Error::new(format!("could not read the settings in {}", file.display()))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(crate::io_at("read", file)(e)),
         }
     }
 
@@ -391,6 +426,9 @@ mod tests {
             ("uk", Some(Locale::Uk)),
             ("uk-UA", Some(Locale::Uk)),
             ("uk_UA.UTF-8", Some(Locale::Uk)),
+            ("vi", Some(Locale::Vi)),
+            ("vi-VN", Some(Locale::Vi)),
+            ("vi_VN.UTF-8", Some(Locale::Vi)),
             ("ruby", None),
             ("ja_JP.UTF-8@variant", Some(Locale::Ja)),
             ("fr-FR", None),
@@ -415,6 +453,7 @@ mod tests {
             (LanguageChoice::Ru, "ru"),
             (LanguageChoice::Tr, "tr"),
             (LanguageChoice::Uk, "uk"),
+            (LanguageChoice::Vi, "vi"),
         ] {
             let cfg = Config {
                 language: choice,

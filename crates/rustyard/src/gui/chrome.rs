@@ -3,9 +3,14 @@ use iced::widget::{button, center, column, container, mouse_area, row, stack, te
 use iced::window::{self, Direction};
 use iced::{Color, Element, Length, Size, Task, Theme, border, color, mouse};
 
+#[cfg(windows)]
+pub(super) mod native;
+
 pub const DRAWS_OWN_FRAME: bool = !cfg!(target_os = "macos");
 pub const TITLE_BAR_HEIGHT: f32 = if DRAWS_OWN_FRAME { 36.0 } else { 28.0 };
 const EDGE: f32 = 5.0;
+const BUTTON_WIDTH: f32 = 46.0;
+const BUTTONS: [Op; 3] = [Op::Minimize, Op::Maximize, Op::Close];
 pub const SIZE: Size = Size::new(1180.0, 780.0);
 pub const MIN_SIZE: Size = Size::new(860.0, 560.0);
 
@@ -96,7 +101,7 @@ pub fn window_button<'a, M: Clone + From<Op> + 'a>(op: Op) -> Element<'a, M> {
     };
     let close = matches!(op, Op::Close);
     button(center(icon))
-        .width(46)
+        .width(BUTTON_WIDTH)
         .height(TITLE_BAR_HEIGHT)
         .padding(0)
         .on_press(M::from(op))
@@ -126,13 +131,7 @@ pub fn strip<'a, M: Clone + From<Op> + 'a>(trailing: bool) -> Element<'a, M> {
     if !(trailing && DRAWS_OWN_FRAME) {
         return drag.into();
     }
-    row![
-        drag,
-        window_button(Op::Minimize),
-        window_button(Op::Maximize),
-        window_button(Op::Close)
-    ]
-    .into()
+    row![drag].extend(BUTTONS.map(window_button)).into()
 }
 
 pub fn frame<'a, M: Clone + From<Op> + 'a>(content: Element<'a, M>) -> Element<'a, M> {

@@ -338,6 +338,88 @@ fn a_program_without_its_executable_bit_is_found() {
 }
 
 #[test]
+fn a_named_program_wins_over_its_manual_or_completion_script() {
+    use std::io::Write;
+
+    let bash = &b"#!/usr/bin/env bash\ncomplete -F _tool tool\n"[..];
+    let script = &b"#!/bin/sh\necho tool\n"[..];
+    let cases = [
+        (
+            Os::Linux,
+            "tool.1",
+            &b".ie \\n(.g .ds Aq \\(aq\n.TH TOOL 1\n"[..],
+            "bin/tool-x86_64-unknown-linux-musl",
+            ELF,
+        ),
+        (
+            Os::Macos,
+            "tool.1",
+            &b".nh\n.TH TOOL 1\n"[..],
+            "bin/tool-aarch64-apple-darwin",
+            MACH_O,
+        ),
+        (Os::Linux, "completions/tool", bash, "usr/bin/tool", ELF),
+        (
+            Os::Linux,
+            "vendor_completions.d/tool",
+            bash,
+            "bin/tool-linux-amd64",
+            script,
+        ),
+        (
+            Os::Macos,
+            "share/zsh/site-functions/tool",
+            bash,
+            "tool-1/usr/bin/tool",
+            MACH_O,
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (os, extra, data, program, body) in cases {
+        for executable in [true, false] {
+            let dir = crate::archive::tests::temp_dir("layout shell files");
+            let _cleanup = Cleanup(dir.clone());
+            let archive = dir.join("tool.zip");
+            let mut zip = zip::ZipWriter::new(fs::File::create(&archive).unwrap());
+            for (file, bytes, bit) in [(extra, data, !executable), (program, body, executable)] {
+                let opts = zip::write::SimpleFileOptions::default().unix_permissions(if bit { 0o755 } else { 0o644 });
+                zip.start_file(file, opts).unwrap();
+                zip.write_all(bytes).unwrap();
+            }
+            zip.finish().unwrap();
+            let content = dir.join("content");
+            let files = archive::extract(&archive, Format::Zip, &content).unwrap();
+            let paths = Paths::under(dir.join("home"));
+            let r = place(&app(&["tool"]), &host(os), &paths, &content, &files, receipt()).unwrap();
+            assert_eq!(fs::read(paths.apps.join("tool").join(extra)).unwrap(), data);
+            if fs::read(&r.executables[0]).unwrap() != body {
+                wrong.push((extra, program, executable));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+#[test]
+fn a_support_file_name_alone_does_not_disqualify_a_program() {
+    let script = &b"#!/bin/sh\necho tool\n"[..];
+    for (file, data) in [("tool.1", ELF), ("tool.1", script), ("tool-completion/tool", script)] {
+        let dir = crate::archive::tests::temp_dir("layout versioned");
+        let _cleanup = Cleanup(dir.clone());
+        let entries = unpack(&dir, &[(file, true, data), ("usr/bin/tool-linux-amd64", true, ELF)]);
+        let chosen = place::find_executables(&app(&["tool"]), &entries, &dir, Os::Linux);
+        assert_eq!(chosen[0].path, Path::new(file));
+    }
+    for (path, data) in [("tool-v3.1", &b"echo tool\n"[..]), ("autocomplete/tool", script)] {
+        assert_eq!(on_path(&["tool"], Os::Linux, &[(path, true, data)]).unwrap(), ["tool"]);
+    }
+    assert_eq!(
+        on_path(&["tool"], Os::Windows, &[("completions/tool.exe", false, b"MZ")]).unwrap(),
+        ["tool.exe"]
+    );
+}
+
+#[test]
 fn executable_documents_and_macos_leftovers_are_not_programs() {
     let files = [
         ("._tool", true, &b"\x00\x05\x16\x07"[..]),
@@ -414,6 +496,123 @@ fn uninstall_after_an_unfinished_update_removes_the_new_program() {
     let out = uninstall(&old, &paths, false).unwrap();
     assert_eq!(out.kept, Vec::<PathBuf>::new());
     assert!(!paths.bin.join("tool.exe").exists());
+}
+
+#[test]
+fn a_launcher_needs_its_header_and_any_recorded_checksum() {
+    let dir = crate::archive::tests::temp_dir("launcher checks");
+    let _cleanup = Cleanup(dir.clone());
+    let target = dir.join("tool");
+    let owned = |name: &str, bytes: &[u8], saved: &[(&str, &[u8])]| {
+        let link = dir.join(name);
+        fs::write(&link, bytes).unwrap();
+        let mut r = receipt();
+        for (file, data) in saved {
+            r.copies.insert(file.to_string(), net::sha256(data));
+        }
+        still_ours(&r, &link, &target)
+    };
+    let script = format!("@echo off\r\n\"{}\" %*\r\n", target.join("tool.exe").display());
+    let original = script.as_bytes();
+    let edited = [original, b"rem local changes\r\n"].concat();
+    let invalid = [original, b"\xff"].concat();
+    let recorded = [("tool.cmd", original)];
+
+    assert!(owned("tool.cmd", original, &[]));
+    assert!(!owned("tool.cmd", b"other", &[]));
+    assert!(owned("tool.cmd", original, &recorded));
+    assert!(!owned("tool.cmd", &edited, &recorded));
+    assert!(!owned("tool.cmd", b"other", &[("tool.cmd", b"other")]));
+    assert!(!owned("tool.cmd", &invalid, &[("tool.cmd", &invalid)]));
+
+    if cfg!(windows) {
+        for name in ["Tool.cmd", "Tool.CMD"] {
+            assert!(!owned(name, &edited, &recorded));
+            assert!(owned(name, original, &recorded));
+            assert!(!owned(name, original, &[(name, original), ("tool.cmd", &edited)]));
+        }
+        let mixed = [("Tool.CMD", original)];
+        assert!(owned("tool.cmd", original, &mixed));
+        assert!(owned("tool.CMD", original, &mixed));
+        assert!(!owned("tool.cmd", &edited, &mixed));
+        assert!(!owned(
+            "tool.cmd",
+            original,
+            &[("Tool.cmd", original), ("tool.cmd", original)]
+        ));
+        assert!(!owned(
+            "tool.cmd",
+            original,
+            &[("Tool.cmd", &edited), ("tool.cmd", original)]
+        ));
+        let saved = [("BjØrn.CmD", original)];
+        assert!(owned("bjørn.cmd", original, &saved));
+        assert!(owned("bjørn.CMD", original, &saved));
+        assert!(!owned("bjørn.cmd", &edited, &saved));
+        let unicode = [("bjørn.cmd", original)];
+        assert!(owned("BJØRN.CmD", original, &unicode));
+        assert!(!owned("BJØRN.cmd", &edited, &unicode));
+        assert!(!owned("tool.CMD", original, &[]));
+        assert!(!owned("tool.CMD", b"other", &[("tool.CMD", b"other")]));
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn an_edited_launcher_survives_an_update_and_removal() {
+    let dir = crate::archive::tests::temp_dir("layout edited");
+    let _cleanup = Cleanup(dir.clone());
+    let paths = Paths::under(dir.join("home"));
+    let content = dir.join("content");
+    let put = |data: &[u8]| {
+        let files = unpack(&content, &[("tool.exe", false, data), ("tool.dll", false, b"library")]);
+        place(&app(&["tool"]), &host(Os::Windows), &paths, &content, &files, receipt())
+    };
+    let old = put(b"one").unwrap();
+    receipts::save(&paths, &old).unwrap();
+    settle(&paths, "tool");
+    let link = paths.bin.join("tool.cmd");
+    let original = fs::read_to_string(&link).unwrap();
+    assert_eq!(old.copies["tool.cmd"], net::sha256(original.as_bytes()));
+    let edited = original + "rem local changes\r\n";
+    fs::write(&link, &edited).unwrap();
+
+    let err = put(b"two").unwrap_err();
+    assert!(err.to_string().contains("was changed"), "{err}");
+    assert_eq!(fs::read(paths.apps.join("tool/tool.exe")).unwrap(), b"one");
+    let removal = remove(&old, &paths, false).unwrap();
+    assert!(removal.kept.contains(&link));
+    assert_eq!(fs::read_to_string(&link).unwrap(), edited);
+}
+
+#[cfg(windows)]
+#[test]
+fn recovery_keeps_the_planned_launcher_checksum() {
+    let dir = crate::archive::tests::temp_dir("layout recovery Bjørn 日本");
+    let _cleanup = Cleanup(dir.clone());
+    let paths = Paths::under(dir.join("home"));
+    let content = dir.join("content");
+    let link = paths.bin.join("tool.cmd");
+    for version in ["one", "two"] {
+        let exe = format!("{version}/tool.exe");
+        let dll = format!("{version}/tool.dll");
+        let files = unpack(
+            &content,
+            &[(&exe, false, version.as_bytes()), (&dll, false, b"library")],
+        );
+        let placed = place(&app(&["tool"]), &host(Os::Windows), &paths, &content, &files, receipt()).unwrap();
+        let original = fs::read_to_string(&link).unwrap();
+        let edited = format!("{original}rem local changes\r\n");
+        fs::write(&link, &edited).unwrap();
+
+        recover(&paths, "tool");
+        let saved = receipts::load(&paths, "tool").unwrap();
+        assert_eq!(saved.launch, placed.launch);
+        assert_eq!(saved.copies["tool.cmd"], net::sha256(original.as_bytes()));
+        assert!(!still_ours(&saved, &link, &paths.apps.join("tool")));
+        assert_eq!(fs::read_to_string(&link).unwrap(), edited);
+        fs::write(&link, original).unwrap();
+    }
 }
 
 #[test]
@@ -593,6 +792,125 @@ fn czkawka_installs_its_terminal_program_and_not_its_window_app() {
             p.action
         );
     }
+}
+
+#[test]
+fn storage_counts_unique_managed_files_and_unshared_launcher_copies() {
+    let dir = crate::archive::tests::temp_dir("storage");
+    let _cleanup = Cleanup(dir.clone());
+    let paths = Paths::under(dir);
+    let mut r = receipt();
+    let app = paths.apps.join(&r.id);
+    let program = app.join("sub/tool");
+    let hard = paths.bin.join("tool");
+    let copy = paths.bin.join("tool-copy");
+    fs::create_dir_all(program.parent().unwrap()).unwrap();
+    fs::create_dir_all(&paths.bin).unwrap();
+    fs::write(&program, b"abc").unwrap();
+    fs::write(app.join("notes"), b"de").unwrap();
+    fs::hard_link(&program, &hard).unwrap();
+    fs::copy(&program, &copy).unwrap();
+    r.files = vec![app.clone(), app.join("sub"), program.clone()];
+    r.executables = vec![hard, copy.clone()];
+    r.copies.insert("tool-copy".into(), net::sha256_file(&copy).unwrap());
+    let mut other = receipt();
+    other.id = "other".into();
+    let second = paths.apps.join(&other.id);
+    fs::create_dir_all(&second).unwrap();
+    fs::hard_link(&program, second.join("shared")).unwrap();
+    fs::write(second.join("extra"), b"f").unwrap();
+    other.files = vec![second];
+    let sizes = storage::measure(&paths, &[r.clone(), other]);
+    assert_eq!(sizes.by_app["tool"].bytes, 8);
+    assert_eq!(sizes.by_app["other"].bytes, 4);
+    assert_eq!(sizes.total.known_bytes(), Some(9));
+    assert!(!sizes.total.partial);
+
+    fs::write(&copy, b"replacement").unwrap();
+    let sizes = storage::measure(&paths, &[r]);
+    assert_eq!(sizes.total.known_bytes(), Some(5));
+    assert!(sizes.total.partial);
+}
+
+#[test]
+fn storage_skips_external_managers_missing_files_and_other_apps() {
+    let dir = crate::archive::tests::temp_dir("storage-scope");
+    let _cleanup = Cleanup(dir.clone());
+    let paths = Paths::under(dir);
+    let other = paths.apps.join("someone-else");
+    let mut r = receipt();
+    let app = paths.apps.join(&r.id);
+    fs::create_dir_all(&app).unwrap();
+    fs::create_dir_all(&other).unwrap();
+    fs::write(other.join("private"), b"foreign").unwrap();
+    fs::write(app.join("tool"), b"ours").unwrap();
+    r.files = vec![
+        app.clone(),
+        other,
+        paths.apps.clone(),
+        app.join("missing"),
+        paths.data.clone(),
+    ];
+    let mut assisted = r.clone();
+    assisted.id = "installer".into();
+    assisted.method = Method::Assisted {
+        format: Format::Installer,
+    };
+    let mut package = r.clone();
+    package.id = "external".into();
+    package.method = Method::Package {
+        manager: Manager::Scoop,
+        package: "external".into(),
+        installed_by: None,
+    };
+    let sizes = storage::measure(&paths, &[r, assisted, package]);
+    assert_eq!(sizes.by_app.len(), 1);
+    assert_eq!(sizes.total.known_bytes(), Some(4));
+    assert!(sizes.total.partial);
+}
+
+#[test]
+fn storage_distinguishes_an_empty_bundle_from_an_unknown_size() {
+    let dir = crate::archive::tests::temp_dir("storage-bundle");
+    let _cleanup = Cleanup(dir.clone());
+    let paths = Paths::under(dir);
+    let mut r = receipt();
+    let bundle = paths.mac_apps.join("Tool.app");
+    let count = |r: &Receipt| storage::measure(&paths, std::slice::from_ref(r)).total.known_bytes();
+    assert_eq!(count(&r), None);
+    r.files.push(bundle.clone());
+    r.launch = Some(bundle.clone());
+    fs::create_dir_all(&bundle).unwrap();
+    assert_eq!(count(&r), Some(0));
+    fs::write(bundle.join("Tool"), b"abcd").unwrap();
+    assert_eq!(count(&r), Some(4));
+    r.launch = None;
+    assert_eq!(count(&r), None);
+}
+
+#[cfg(unix)]
+#[test]
+fn storage_never_follows_a_link_from_an_app_or_a_receipt() {
+    let dir = crate::archive::tests::temp_dir("storage-links");
+    let _cleanup = Cleanup(dir.clone());
+    let paths = Paths::under(dir);
+    let mut r = receipt();
+    let app = paths.apps.join(&r.id);
+    fs::create_dir_all(&app).unwrap();
+    fs::write(paths.data.join("outside"), b"secret").unwrap();
+    fs::write(app.join("tool"), b"ok").unwrap();
+    std::os::unix::fs::symlink(&paths.data, app.join("link")).unwrap();
+    r.files = vec![app.clone()];
+    let size = storage::measure(&paths, std::slice::from_ref(&r)).total;
+    assert_eq!(size.known_bytes(), Some(2));
+    assert!(!size.partial);
+    r.files = vec![app.join("link/outside")];
+    assert_eq!(
+        storage::measure(&paths, std::slice::from_ref(&r)).total.known_bytes(),
+        None
+    );
+    r.files = vec![app.join("link")];
+    assert_eq!(storage::measure(&paths, &[r]).total.known_bytes(), None);
 }
 
 #[test]

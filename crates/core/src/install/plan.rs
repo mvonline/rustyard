@@ -117,6 +117,11 @@ fn pulled_error(what: &str, b: &Block) -> Error {
 }
 
 impl Plan {
+    pub fn for_profile(app: &App, host: &Host, config: &Config, blocked: &[Block]) -> Result<Self> {
+        let estimate = plan_with(app, host, config, &|_, _| true)?;
+        refuse_pulled(app, estimate, blocked)
+    }
+
     /// SHA-256 (hex) of the file to download, when it is known.
     pub fn sha256(&self) -> Option<&str> {
         let Action::Download { check, .. } = &self.action else {
@@ -369,16 +374,21 @@ fn package_plan(app: &App, host: &Host, offers: Offers) -> Option<Plan> {
 /// Decide how to install `app` on this machine; makes no changes. Refuses what
 /// maintainers pulled: `blocked` is the index's list.
 pub fn plan(app: &App, host: &Host, config: &Config, blocked: &[Block]) -> Result<Plan> {
-    plan_asking(app, host, config, blocked, &|m, pkg| m.has_installed(pkg))
+    plan_for(app, host, config, None, blocked)
 }
 
 /// Whether a manager has a package already, as [`Manager::has_installed`]
 /// answers it.
 pub type Asks<'a> = &'a dyn Fn(Manager, &str) -> std::result::Result<bool, TimedOut>;
 
-/// Like [`plan`], asking `ask` whether the manager it would install with has
-/// the app already, so that the caller can say that it waits.
+/// Plan a fresh install using `ask` to decide whether to adopt an existing
+/// package. A yes or no answer cannot distinguish Cargo sources. Use
+/// [`plan_for_checking`] to detect a source conflict while planning.
 pub fn plan_asking(app: &App, host: &Host, config: &Config, blocked: &[Block], ask: Asks) -> Result<Plan> {
+    plan_for_asking(app, host, config, None, blocked, ask)
+}
+
+fn new_plan(app: &App, host: &Host, config: &Config, blocked: &[Block]) -> Result<Plan> {
     if let Some(b) = blocked.iter().find(|b| b.app == app.id() && b.whole_app()) {
         return Err(pulled_error(&app.manifest.name, b));
     }
@@ -388,11 +398,13 @@ pub fn plan_asking(app: &App, host: &Host, config: &Config, blocked: &[Block], a
     {
         p.notes.push(test.note());
     }
-    let p = adopting(p, ask)?;
     refuse_pulled(app, p, blocked)
 }
 
-pub(super) fn adopting(p: Plan, ask: Asks) -> Result<Plan> {
+/// Checks for a manageable package, as [`Manager::matching_copy`] does.
+pub type CheckCopy<'a> = &'a dyn Fn(Manager, &str) -> std::result::Result<bool, CopyError>;
+
+pub(super) fn adopting(p: Plan, ask: CheckCopy) -> Result<Plan> {
     let Action::Package {
         manager,
         package,
@@ -402,8 +414,33 @@ pub(super) fn adopting(p: Plan, ask: Asks) -> Result<Plan> {
         return Ok(p);
     };
     let manager = *manager;
-    let have = ask(manager, package).map_err(|TimedOut| Error::new(no_answer(manager, &p.name)))?;
+    let have = checked_copy(manager, &p.name, PackageJob::Install, ask(manager, package))?;
     Ok(adopt_if_present(p, &|_, _| have))
+}
+
+pub(super) fn checked_copy(
+    manager: Manager,
+    name: &str,
+    job: PackageJob,
+    answer: std::result::Result<bool, CopyError>,
+) -> Result<bool> {
+    match answer {
+        Err(CopyError::NoCargo) if manager == Manager::CargoBinstall && job != PackageJob::Adopt => Ok(false),
+        other => other.map_err(|e| Error::new(copy_error(manager, name, e))),
+    }
+}
+
+/// Why Rustyard stopped when checking a package manager's copy.
+pub fn copy_error(manager: Manager, name: &str, error: CopyError) -> String {
+    match error {
+        CopyError::TimedOut => no_answer(manager, name),
+        CopyError::NoCargo | CopyError::Unavailable => {
+            format!("Cargo could not list the installed crates, so Rustyard left {name} alone.")
+        }
+        CopyError::OtherSource => format!(
+            "Cargo has a copy of {name} from another source. Rustyard left it alone to avoid replacing it with the published crate."
+        ),
+    }
 }
 
 /// Why nothing was installed or managed: `manager` gave no answer in time.
@@ -471,10 +508,10 @@ pub fn plan_for(
     installed: Option<&Receipt>,
     blocked: &[Block],
 ) -> Result<Plan> {
-    plan_for_asking(app, host, config, installed, blocked, &|m, pkg| m.has_installed(pkg))
+    plan_for_checking(app, host, config, installed, blocked, &Manager::matching_copy)
 }
 
-/// Like [`plan_for`], asking as [`plan_asking`] does.
+/// Ask about fresh installs as [`plan_asking`] does. Updates follow the receipt.
 pub fn plan_for_asking(
     app: &App,
     host: &Host,
@@ -483,8 +520,24 @@ pub fn plan_for_asking(
     blocked: &[Block],
     ask: Asks,
 ) -> Result<Plan> {
+    plan_for_checking(app, host, config, installed, blocked, &|m, pkg| {
+        ask(m, pkg).map_err(Into::into)
+    })
+}
+
+/// Ask about the source of an existing package before planning to adopt it.
+/// Updates follow the receipt. Rustyard checks the Cargo source immediately
+/// before running an update, so planning one leaves the manager alone.
+pub fn plan_for_checking(
+    app: &App,
+    host: &Host,
+    config: &Config,
+    installed: Option<&Receipt>,
+    blocked: &[Block],
+    ask: CheckCopy,
+) -> Result<Plan> {
     let Some(r) = installed else {
-        return plan_asking(app, host, config, blocked, ask);
+        return adopting(new_plan(app, host, config, blocked)?, ask);
     };
     if let Method::Package {
         manager, package: pkg, ..

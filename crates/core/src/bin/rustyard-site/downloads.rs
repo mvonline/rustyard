@@ -235,7 +235,10 @@ pub(super) fn sources(index: &Index, app: &App) -> String {
         let mut notes = Vec::new();
         let (kind, what) = match &route {
             Route::Download { plan, emulated } => {
-                let Action::Download { url, file_name, .. } = &plan.action else {
+                let Action::Download {
+                    url, file_name, size, ..
+                } = &plan.action
+                else {
                     continue;
                 };
                 version.get_or_insert_with(|| plan.version.clone());
@@ -244,6 +247,14 @@ pub(super) fn sources(index: &Index, app: &App) -> String {
                     esc(url),
                     esc(file_name)
                 );
+                if *size > 0 {
+                    let label = match *size {
+                        1..1024 => format!("{size} B"),
+                        1024..1_048_576 => format!("{:.1} KiB", *size as f64 / 1024.0),
+                        _ => format!("{:.1} MiB", *size as f64 / 1_048_576.0),
+                    };
+                    let _ = write!(what, " ({label})");
+                }
                 let host = url
                     .strip_prefix("https://")
                     .and_then(|u| u.split('/').next())
@@ -433,6 +444,23 @@ mod tests {
         app.meta.attested = vec!["a".repeat(64)];
         app.meta.assets = files;
         section(&app_page(&index, index.app("ripgrep").unwrap())).to_string()
+    }
+
+    #[test]
+    fn a_download_shows_the_size_of_the_selected_file_when_known() {
+        let mut windows = file("rg-x86_64-pc-windows-msvc.zip", true);
+        windows.size = 1_572_864;
+        let mut linux = file("rg-x86_64-unknown-linux-gnu.tar.gz", true);
+        linux.size = 768 * 1024;
+        let mut mac = file("rg-aarch64-apple-darwin.tar.gz", true);
+        mac.size = 0;
+        let mut small = file("rg-aarch64-unknown-linux-gnu.tar.gz", true);
+        small.size = 512;
+        let sources = ripgrep_page(vec![windows, linux, mac, small]);
+        assert!(sources.contains("gnu.tar.gz</code></a> (512 B)"));
+        assert!(sources.contains("msvc.zip</code></a> (1.5 MiB)"));
+        assert!(sources.contains("gnu.tar.gz</code></a> (768.0 KiB)"));
+        assert!(sources.contains("darwin.tar.gz</code></a></p>"));
     }
 
     #[test]

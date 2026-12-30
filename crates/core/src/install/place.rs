@@ -100,13 +100,28 @@ pub(super) fn still_ours(r: &Receipt, link: &Path, app_dir: &Path) -> bool {
     if meta.file_type().is_symlink() {
         return fs::read_link(link).is_ok_and(|to| to.starts_with(app_dir));
     }
-    if link.extension().is_some_and(|x| x == "cmd") {
+    let name = link.file_name().unwrap_or_default().to_string_lossy();
+    if let Some(ext) = link.extension().and_then(|ext| ext.to_str())
+        && (ext == "cmd" || cfg!(windows) && ext.eq_ignore_ascii_case("cmd"))
+    {
+        let saved = if cfg!(windows) {
+            let name = name.to_lowercase();
+            let mut matches = r.copies.iter().filter(|(key, _)| key.to_lowercase() == name);
+            let first = matches.next();
+            if matches.next().is_some() {
+                return false;
+            }
+            first.map(|(_, sha)| sha)
+        } else {
+            r.copies.get(name.as_ref())
+        };
         let (named, found) = launcher_starts(link, app_dir);
         return meta.is_file()
-            && fs::read_to_string(link)
-                .is_ok_and(|t| t.starts_with(&named) || found.is_some_and(|f| t.starts_with(&f)));
+            && fs::read_to_string(link).is_ok_and(|text| {
+                let matches = text.starts_with(&named) || found.is_some_and(|f| text.starts_with(&f));
+                matches && saved.map_or(ext == "cmd", |sha| net::sha256(text.as_bytes()) == *sha)
+            });
     }
-    let name = link.file_name().unwrap_or_default().to_string_lossy();
     if let Some(sha) = r.copies.get(name.as_ref()) {
         return net::sha256_file(link).is_ok_and(|now| now == *sha);
     }
@@ -306,18 +321,62 @@ pub(super) struct Program {
     pub(super) name: String,
 }
 
+fn looks_like_support_file(path: &Path, name: &str, content: &Path) -> bool {
+    let manual = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(|s| s.eq_ignore_ascii_case(name))
+        && path
+            .extension()
+            .is_some_and(|s| matches!(s.as_encoded_bytes(), [b'1'..=b'9']));
+    let completion = path
+        .ancestors()
+        .skip(1)
+        .filter_map(|d| d.file_name()?.to_str())
+        .any(|d| {
+            let d = d.to_ascii_lowercase().replace('_', "-");
+            let d = d.strip_suffix(".d").unwrap_or(&d);
+            let kind = match d.split_once('-') {
+                Some(("bash" | "zsh" | "fish" | "shell" | "vendor", kind)) => kind,
+                _ => d,
+            };
+            matches!(kind, "completion" | "completions" | "complete" | "autocomplete")
+                || matches!(d, "site-functions" | "vendor-functions")
+        });
+    if !manual && !completion {
+        return false;
+    }
+    match content_of(&content.join(path)) {
+        Content::Native => false,
+        Content::Script => completion,
+        Content::Other => true,
+    }
+}
+
 pub(super) fn find_executables(app: &App, files: &[Extracted], content: &Path, os: Os) -> Vec<Program> {
     let mut cands: Vec<&Extracted> = files.iter().filter(|e| depth(&e.path) <= 4).collect();
     cands.sort_by_key(|e| (depth(&e.path), e.path.clone()));
     let mut out: Vec<Program> = Vec::new();
     if !app.manifest.binaries.is_empty() {
         for name in &app.manifest.binaries {
-            let best = cands
+            let candidates = cands
                 .iter()
                 .filter(|e| !out.iter().any(|p| p.path == e.path))
                 .filter_map(|e| Some((likeness(&program_stem(&e.path), name)?, e)))
-                .filter(|(l, e)| os != Os::Windows && *l == Likeness::Exact || named_like_a_program(&e.path, os))
-                .min_by_key(|(l, _)| *l);
+                .filter(|(l, e)| os != Os::Windows && *l == Likeness::Exact || named_like_a_program(&e.path, os));
+            let mut best = candidates.clone().min_by_key(|(l, _)| *l);
+            if os != Os::Windows
+                && let Some((_, file)) = best
+                && looks_like_support_file(&file.path, name, content)
+            {
+                best = candidates
+                    .filter(|(_, e)| {
+                        !looks_like_support_file(&e.path, name, content)
+                            && content_of(&content.join(&e.path)) != Content::Other
+                    })
+                    .min_by_key(|(l, _)| *l)
+                    .or(best);
+            }
             if let Some((_, e)) = best {
                 out.push(Program {
                     path: e.path.clone(),
@@ -423,13 +482,16 @@ fn launcher_starts(link: &Path, dir: &Path) -> (String, Option<String>) {
 }
 
 #[cfg(not(unix))]
-fn launcher(link: &Path, target: &Path) -> String {
-    match launcher_starts(link, target) {
+fn launcher(link: &Path, target: &Path) -> Option<String> {
+    if link.extension().is_none_or(|x| x != "cmd") {
+        return None;
+    }
+    Some(match launcher_starts(link, target) {
         (_, Some(found)) if !link.to_string_lossy().is_ascii() => {
             format!("{found}\" %*\r\nexit /b %errorlevel%\r\n:find\r\nset \"RUSTYARD_BIN=%~dp0\"\r\nexit /b\r\n")
         }
         (named, _) => format!("{named}\" %*\r\n"),
-    }
+    })
 }
 
 pub(super) fn find_app_bundle(dir: &Path) -> Option<PathBuf> {
@@ -580,12 +642,19 @@ pub(super) fn place(
         }
     }
     let main = exes[0].path.clone();
-    let mut copies = BTreeMap::new();
+    let main_sha = net::sha256_file(&content.join(&main))?;
+    let mut copies = BTreeMap::<String, String>::new();
+    #[cfg(not(unix))]
     for (exe, link) in &links {
-        if !cfg!(unix) && link.extension().is_none_or(|x| x != "cmd") {
-            let name = link.file_name().unwrap_or_default().to_string_lossy().into_owned();
-            copies.insert(name, net::sha256_file(&content.join(exe))?);
-        }
+        let name = link.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let sha = if let Some(text) = launcher(link, &target.join(exe)) {
+            net::sha256(text.as_bytes())
+        } else if *exe == main {
+            main_sha.clone()
+        } else {
+            net::sha256_file(&content.join(exe))?
+        };
+        copies.insert(name, sha);
     }
     let desktop_entry =
         (os == Os::Linux && r.gui).then(|| paths.desktop_entries.join(format!("rustyard-{}.desktop", r.id)));
@@ -599,14 +668,6 @@ pub(super) fn place(
     let mut planned = r.clone();
     planned.files.extend(desktop_entry.iter().chain(&shortcut).cloned());
     planned.copies.extend(copies.clone());
-    let main_sha = links
-        .iter()
-        .find(|(exe, _)| *exe == main)
-        .and_then(|(_, l)| copies.get(l.file_name()?.to_str()?).cloned());
-    let main_sha = match main_sha {
-        Some(sha) => sha,
-        None => net::sha256_file(&content.join(&main))?,
-    };
     begin(paths, &planned, old.as_ref(), &stale, (target.join(&main), main_sha))?;
 
     fs::create_dir_all(&paths.apps).map_err(io_at("create", &paths.apps))?;
@@ -770,8 +831,8 @@ pub(super) fn expose(target: &Path, link: &Path) -> Result<()> {
     #[cfg(unix)]
     std::os::unix::fs::symlink(target, link)?;
     #[cfg(not(unix))]
-    if link.extension().is_some_and(|x| x == "cmd") {
-        fs::write(link, launcher(link, target))?;
+    if let Some(text) = launcher(link, target) {
+        fs::write(link, text)?;
     } else if fs::hard_link(target, link).is_err() {
         // EXTERNAL: a hard link cannot cross volumes.
         fs::copy(target, link)?;

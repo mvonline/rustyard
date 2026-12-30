@@ -1,0 +1,14 @@
+name = "Mite"
+repository = "https://github.com/0MDP/Mite"
+description = "A photo and video viewer for Windows 11 with a gallery and an editor."
+icon = "https://raw.githubusercontent.com/0MDP/Mite/HEAD/docs/icon.png"
+category = "productivity"
+gui = true
+keywords = ["photos", "photo viewer", "image viewer", "photo gallery", "photo editor", "microsoft photos", "video player", "ocr", "qr code"]
+alternatives_to = [
+  { name = "irfanview", relation = "partial", notes = "Covers viewing photos, GIFs and videos, a gallery with search, basic editing, printing and saving in other formats. Missing: converting or renaming many files at once, scanning, plugins and many of the less common formats. Keep IrfanView if you need those, or a Windows older than 11. Compared from both programs' documentation, not by running them.", compared_on = "windows", checked = "2026-12-30" },
+]
+
+[install.windows]
+type = "exe"
+asset_pattern = "Mite-setup-*.exe"

@@ -129,7 +129,17 @@ pub struct Applied {
 /// Let the installed `app` take over `commands`. A name belongs to one app at a time; the latest choice wins.
 pub fn apply(paths: &Paths, app: &App, commands: &[String], mode: Mode) -> Result<Applied> {
     refuse_while_unreadable(paths)?;
-    let Some(mut r) = receipts::load(paths, app.id()) else {
+    apply_to(paths, app, commands, mode, &receipts::load_all(paths))
+}
+
+pub(crate) fn apply_to(
+    paths: &Paths,
+    app: &App,
+    commands: &[String],
+    mode: Mode,
+    before_all: &[Receipt],
+) -> Result<Applied> {
+    let Some(mut r) = before_all.iter().find(|r| r.id == app.id()).cloned() else {
         bail!("{} is not installed", app.manifest.name);
     };
     let program = launch_command(&r, app)?;
@@ -140,8 +150,7 @@ pub fn apply(paths: &Paths, app: &App, commands: &[String], mode: Mode) -> Resul
     if commands.is_empty() {
         bail!("{} has nothing to replace on this computer", app.manifest.name);
     }
-    let before_all = receipts::load_all(paths);
-    for mut other in before_all.clone() {
+    for mut other in before_all.iter().cloned() {
         let before = other.replaces.len();
         other.replaces.retain(|t| !commands.contains(&&t.command));
         if other.id != r.id && other.replaces.len() != before {
@@ -160,7 +169,7 @@ pub fn apply(paths: &Paths, app: &App, commands: &[String], mode: Mode) -> Resul
     let blocked = match sync(paths) {
         Ok(b) => b,
         Err(e) => {
-            for r in &before_all {
+            for r in before_all {
                 receipts::save(paths, r)?;
             }
             let _ = sync(paths);
@@ -419,6 +428,99 @@ pub fn behind(paths: &Paths) -> bool {
 pub fn sync(paths: &Paths) -> Result<Option<String>> {
     let here = if paths.isolated { Vec::new() } else { profiles_here() };
     sync_with(paths, here)
+}
+
+pub fn check(paths: &Paths) -> Result<(Vec<String>, usize)> {
+    let (all, bad) = receipts::scan(paths);
+    if let Some(file) = bad.first() {
+        bail!("cannot check replacements while {} is unreadable", file.display());
+    }
+    let mut names = std::collections::BTreeSet::new();
+    let mut rows = Vec::new();
+    let mut saved = Vec::new();
+    for r in all {
+        for t in r.replaces {
+            if !crate::manifest::is_valid_binary(&t.command) {
+                bail!("invalid command in the receipt for {}", r.id);
+            }
+            let key = if cfg!(windows) {
+                t.command.to_ascii_lowercase()
+            } else {
+                t.command.clone()
+            };
+            if !names.insert(key) {
+                bail!("more than one replacement for {}", t.command);
+            }
+            let program = Path::new(&t.program);
+            let found = if program.is_absolute() {
+                crate::pkgmgr::is_executable(program)
+            } else {
+                crate::manifest::is_valid_binary(&t.program) && which(&t.program).is_some()
+            };
+            if !found {
+                bail!("the program for {} could not be found ({})", t.command, r.id);
+            }
+            let action = match t.mode {
+                Mode::Redirect => "redirected to",
+                Mode::Retire => "retired by",
+            };
+            rows.push(format!("{} {action} {}", t.command, r.id));
+            saved.push(t);
+        }
+    }
+    let profiles = if paths.isolated {
+        Vec::new()
+    } else {
+        profiles_here().into_iter().map(|(p, _)| p).collect()
+    };
+    check_files(paths, &saved, &profiles)?;
+    Ok((rows, profiles.len()))
+}
+
+fn check_files(paths: &Paths, saved: &[Takeover], profiles: &[Profile]) -> Result<()> {
+    for family in [Family::Sh, Family::Fish, Family::PowerShell] {
+        let file = generated(paths, family);
+        let active = is_native(family) || profiles.iter().any(|p| p.family == family);
+        if saved.is_empty() || !active {
+            if file.try_exists().map_err(io_at("read", &file))? {
+                bail!("{} is no longer needed", file.display());
+            }
+        } else {
+            match fs::read(&file) {
+                Ok(bytes) if bytes == script(family, saved).as_bytes() => {}
+                Ok(_) => bail!("{} differs from the saved choices", file.display()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => bail!("{} is missing", file.display()),
+                Err(e) => return Err(io_at("read", &file)(e)),
+            }
+        }
+    }
+    for profile in profiles {
+        if saved.is_empty() {
+            if has_line(profile).map_err(io_at("read", &profile.file))? {
+                bail!("{} still loads Rustyard", profile.file.display());
+            }
+        } else {
+            let text = match fs::read_to_string(&profile.file) {
+                Ok(text) => text,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+                Err(e) => return Err(io_at("read", &profile.file)(e)),
+            };
+            let expected = load_line(profile.family, &generated(paths, profile.family));
+            let mut lines = text.lines().filter(|l| l.contains(MARKER));
+            let Some(line) = lines.next() else {
+                let note = if profile.family == Family::PowerShell {
+                    " PowerShell's execution policy may prevent Rustyard from adding it."
+                } else {
+                    ""
+                };
+                bail!("{} is missing the Rustyard load line.{note}", profile.file.display());
+            };
+            if line != expected || lines.next().is_some() {
+                bail!("{} has a stale or duplicate Rustyard load line", profile.file.display());
+            }
+        }
+    }
+    Ok(())
 }
 
 fn writing() -> MutexGuard<'static, ()> {
@@ -807,8 +909,154 @@ fn write(paths: &Paths, takeovers: &[Takeover], profiles: &[Profile]) -> Result<
     all(done)
 }
 
-fn edit_profile(file: &Path, line: Option<&str>) -> Result<()> {
-    let (old, existed) = match fs::read(file) {
+pub fn preview(paths: &Paths, app: &App, commands: &[String], mode: Mode) -> Result<Vec<String>> {
+    let commands: Vec<_> = commands
+        .iter()
+        .filter(|c| crate::manifest::is_valid_binary(c))
+        .collect();
+    if commands.is_empty() {
+        bail!("{} has nothing to replace on this computer", app.manifest.name);
+    }
+    let (mut all, bad) = receipts::scan(paths);
+    if let Some(file) = bad.first() {
+        bail!("cannot preview while {} is unreadable", file.display());
+    }
+    let before: Vec<_> = all.iter().flat_map(|r| r.replaces.iter().cloned()).collect();
+    let mut lines = Vec::new();
+    for r in &mut all {
+        r.replaces.retain(|t| {
+            let taking = commands.contains(&&t.command);
+            if taking && r.id != app.id() {
+                lines.push(format!("{} would no longer belong to {}.", t.command, r.id));
+            }
+            !taking
+        });
+    }
+    let after = if let Some(r) = all.iter_mut().find(|r| r.id == app.id()) {
+        let program = launch_command(r, app)?;
+        r.replaces.extend(commands.into_iter().map(|c| Takeover {
+            command: c.clone(),
+            mode,
+            program: program.clone(),
+        }));
+        Some(all.into_iter().flat_map(|r| r.replaces).collect::<Vec<_>>())
+    } else {
+        lines.push(format!(
+            "Rustyard would first try to install {}. The exact command lines depend on that install.",
+            app.manifest.name
+        ));
+        None
+    };
+    let profiles = if paths.isolated {
+        Vec::new()
+    } else {
+        profiles_here().into_iter().map(|(p, _)| p).collect()
+    };
+    preview_changes(paths, &profiles, &before, after.as_deref(), lines)
+}
+
+fn preview_changes(
+    paths: &Paths,
+    profiles: &[Profile],
+    before: &[Takeover],
+    after: Option<&[Takeover]>,
+    mut lines: Vec<String>,
+) -> Result<Vec<String>> {
+    for item in before.iter().chain(after.into_iter().flatten()) {
+        let program = &item.program;
+        if !crate::manifest::is_valid_binary(&item.command)
+            || program.chars().any(char::is_control)
+            || (!Path::new(program).is_absolute() && !crate::manifest::is_valid_binary(program))
+        {
+            bail!("cannot preview an invalid replacement. Check the saved commands and programs.");
+        }
+    }
+    let mut errors = Vec::new();
+    let mut powershell = false;
+    for p in profiles {
+        let line = load_line(p.family, &generated(paths, p.family));
+        let (text, existed) = match read_profile(&p.file) {
+            Ok(profile) => profile,
+            Err(e) => {
+                errors.push(e.to_string());
+                continue;
+            }
+        };
+        if !text.lines().any(|l| l == line) {
+            powershell |= p.family == Family::PowerShell;
+            lines.push(format!("{}:", p.file.display()));
+            if text.lines().any(|l| l.contains(MARKER)) {
+                lines.push("  Replaces the previous Rustyard line.".into());
+            }
+            if !existed {
+                lines.push(format!("+ {CREATED}"));
+            }
+            lines.push(format!("+ {line}"));
+        }
+    }
+    let notice = lines.len();
+    if after == Some(before) {
+        lines.push("The command entries already match the saved choices.".into());
+    }
+    for family in [Family::Sh, Family::Fish, Family::PowerShell] {
+        let file = generated(paths, family);
+        let existing = match fs::read(&file) {
+            Ok(bytes) => Some(bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                errors.push(io_at("read", &file)(e).to_string());
+                continue;
+            }
+        };
+        if !is_native(family) && !profiles.iter().any(|p| p.family == family) {
+            if existing.is_some() {
+                lines.push(format!("Would remove the unused script {}.", file.display()));
+            }
+            continue;
+        }
+        let Some(after) = after else {
+            powershell |= family == Family::PowerShell;
+            lines.push(format!("Would update {} after installation.", file.display()));
+            continue;
+        };
+        if existing.as_deref() == Some(script(family, after).as_bytes()) {
+            continue;
+        }
+        powershell |= family == Family::PowerShell;
+        lines.push(format!("{}:", file.display()));
+        if existing.as_deref() == Some(script(family, before).as_bytes()) {
+            let start = lines.len();
+            for old in before.iter().filter(|t| !after.contains(t)) {
+                lines.extend(entry(family, old).lines().map(|l| format!("- {l}")));
+            }
+            for next in after.iter().filter(|t| !before.contains(t)) {
+                lines.extend(entry(family, next).lines().map(|l| format!("+ {l}")));
+            }
+            if lines.len() != start {
+                continue;
+            }
+        }
+        lines.push("  Would regenerate the script with these entries.".into());
+        for next in after {
+            lines.extend(entry(family, next).lines().map(|l| format!("+ {l}")));
+        }
+    }
+    if powershell {
+        lines.insert(
+            notice,
+            "PowerShell execution policy may stop the profile or script from running.".into(),
+        );
+    }
+    if !errors.is_empty() {
+        lines.insert(0, "Incomplete preview. No files will be changed.".into());
+        lines.extend(errors);
+        return Err(Error::new(lines.join("\n")));
+    }
+    Ok(lines)
+}
+
+fn read_profile(file: &Path) -> Result<(String, bool)> {
+    Ok(match fs::read(file) {
         Ok(b) => {
             let text = String::from_utf8(b).map_err(|_| {
                 Error::new(format!(
@@ -820,7 +1068,11 @@ fn edit_profile(file: &Path, line: Option<&str>) -> Result<()> {
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => (String::new(), false),
         Err(e) => return Err(io_at("read", file)(e)),
-    };
+    })
+}
+
+fn edit_profile(file: &Path, line: Option<&str>) -> Result<()> {
+    let (old, existed) = read_profile(file)?;
     if line.is_some_and(|l| old.lines().any(|x| x == l)) {
         return Ok(());
     }
@@ -1169,6 +1421,126 @@ mod tests {
     }
 
     #[test]
+    fn the_preview_matches_the_profile_and_command_lines_written_for_each_shell() {
+        let dir = crate::archive::tests::temp_dir("preview-profiles");
+        let paths = Paths::under(dir.join("data"));
+        let profiles = [Family::Sh, Family::Fish, Family::PowerShell].map(|family| Profile {
+            family,
+            file: dir.join(format!("{family:?}")),
+        });
+        let original = format!("private text {MARKER}\n");
+        fs::write(&profiles[0].file, &original).unwrap();
+        let pending = [takeover("ls", Mode::Redirect), takeover("cat", Mode::Retire)];
+        let preview = preview_changes(&paths, &profiles, &[], Some(&pending), vec![]).unwrap();
+        assert!(preview.iter().all(|l| !l.contains("private text")));
+        assert_eq!(fs::read_to_string(&profiles[0].file).unwrap(), original);
+        assert!(!profiles[1].file.exists() && !paths.data.exists());
+
+        write(&paths, &pending, &profiles).unwrap();
+        let added: Vec<_> = preview.iter().filter_map(|l| l.strip_prefix("+ ")).collect();
+        let mut actual = String::new();
+        for p in &profiles {
+            actual.push_str(&fs::read_to_string(&p.file).unwrap());
+        }
+        for p in &profiles {
+            let text = fs::read_to_string(generated(&paths, p.family)).unwrap();
+            actual.push_str(text.strip_prefix(&script(p.family, &[])).unwrap());
+        }
+        assert_eq!(added, actual.lines().collect::<Vec<_>>());
+
+        let same = preview_changes(&paths, &profiles, &pending, Some(&pending), vec![]).unwrap();
+        assert_eq!(same.len(), 1, "{same:?}");
+        assert!(same[0].contains("already match"));
+
+        let changed = [takeover("ls", Mode::Retire), takeover("cat", Mode::Redirect)];
+        let update = preview_changes(&paths, &profiles, &pending, Some(&changed), vec![]).unwrap();
+        assert!(update.iter().any(|line| line.contains("execution policy")));
+        for p in &profiles {
+            for old in &pending {
+                assert!(entry(p.family, old).lines().all(|l| update.contains(&format!("- {l}"))));
+            }
+            for next in &changed {
+                assert!(
+                    entry(p.family, next)
+                        .lines()
+                        .all(|l| update.contains(&format!("+ {l}")))
+                );
+            }
+        }
+        let missing = generated(&paths, if cfg!(windows) { Family::Sh } else { Family::PowerShell });
+        let detached = preview_changes(&paths, &[], &pending, Some(&pending), vec![]).unwrap();
+        assert!(detached.contains(&format!("Would remove the unused script {}.", missing.display())));
+        assert!(missing.is_file());
+        fs::remove_file(&missing).unwrap();
+        let stale = preview_changes(&paths, &profiles, &pending, Some(&pending), vec![]).unwrap();
+        assert!(stale.iter().any(|l| l.contains("already match")));
+        assert!(stale.contains(&format!("{}:", missing.display())));
+        assert!(stale.iter().any(|l| l.starts_with("+ ") && l.contains("ls")));
+        assert!(!missing.exists());
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_preview_reports_the_other_profiles_even_if_one_cannot_be_read() {
+        let dir = crate::archive::tests::temp_dir("preview-unreadable");
+        let paths = Paths::under(dir.join("data"));
+        let profiles = [
+            Profile {
+                family: Family::Sh,
+                file: dir.join("bad"),
+            },
+            Profile {
+                family: Family::PowerShell,
+                file: dir.join("good"),
+            },
+        ];
+        fs::write(&profiles[0].file, [0xff, 0xfe]).unwrap();
+        let message = preview_changes(&paths, &profiles, &[], None, vec![])
+            .unwrap_err()
+            .to_string();
+        assert!(message.starts_with("Incomplete preview. No files will be changed."));
+        assert!(message.contains("bad") && message.contains("good") && message.contains("replace.ps1"));
+        assert!(message.contains("execution policy"));
+        assert!(!profiles[1].file.exists() && !paths.data.exists());
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_preview_rejects_invalid_programs_in_the_proposed_entries() {
+        let dir = crate::archive::tests::temp_dir("preview-invalid-program");
+        let paths = Paths::under(dir.join("data"));
+        let mut invalid = takeover("ls", Mode::Redirect);
+        invalid.program = "not a name".into();
+        let message = preview_changes(&paths, &[], &[], Some(&[invalid]), vec![])
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains("invalid replacement"), "{message}");
+        assert!(!paths.data.exists());
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_preview_needs_a_valid_command() {
+        let dir = crate::archive::tests::temp_dir("preview-empty");
+        let paths = Paths {
+            isolated: true,
+            ..Paths::under(dir.clone())
+        };
+        let app = App {
+            manifest: crate::manifest::Manifest::parse(
+                "name = \"eza\"\nrepository = \"https://github.com/a/eza\"\nbinaries = [\"eza\"]",
+                "eza",
+            )
+            .unwrap(),
+            meta: Default::default(),
+        };
+        for commands in [vec![], vec!["not a name".into()]] {
+            assert!(preview(&paths, &app, &commands, Mode::Redirect).is_err());
+        }
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
     fn profile_keeps_everything_else_and_undo_is_exact() {
         let dir = crate::archive::tests::temp_dir("replace-profile");
         let paths = Paths::under(dir.join("data"));
@@ -1204,6 +1576,46 @@ mod tests {
         edit_profile(&file, None).unwrap();
         assert!(!file.exists());
         edit_profile(&file, None).unwrap();
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn checking_a_profile_requires_the_current_load_line_and_never_writes_it() {
+        let dir = crate::archive::tests::temp_dir("check-profile");
+        let paths = Paths::under(dir.join("data"));
+        let profiles = [Profile {
+            family: Family::PowerShell,
+            file: dir.join("profile.ps1"),
+        }];
+        let file = &profiles[0].file;
+        let saved = [takeover("ls", Mode::Retire)];
+        write(&paths, &saved, &profiles).unwrap();
+        check_files(&paths, &saved, &profiles).unwrap();
+
+        let current = fs::read_to_string(file).unwrap();
+        let old = format!(". /old/replace.ps1 {MARKER}\n");
+        for stale in [old.clone(), format!("{current}{old}"), format!("{old}{current}")] {
+            fs::write(file, &stale).unwrap();
+            let err = check_files(&paths, &saved, &profiles).unwrap_err();
+            assert!(err.to_string().contains("profile.ps1"), "{err}");
+            assert_eq!(fs::read_to_string(file).unwrap(), stale);
+        }
+        fs::remove_file(file).unwrap();
+        let err = check_files(&paths, &saved, &profiles).unwrap_err();
+        assert!(err.to_string().contains("policy"), "{err}");
+        assert!(!file.exists());
+
+        let script = generated(&paths, Family::PowerShell);
+        let err = check_files(&paths, &[], &profiles).unwrap_err();
+        assert!(err.to_string().contains("no longer needed") && script.is_file());
+        fs::remove_file(&script).unwrap();
+        let err = check_files(&paths, &saved, &profiles).unwrap_err();
+        assert!(err.to_string().contains("replace.ps1") && !script.exists());
+        write(&paths, &[], &profiles).unwrap();
+        fs::write(file, &current).unwrap();
+        let err = check_files(&paths, &[], &profiles).unwrap_err();
+        assert!(err.to_string().contains("still loads Rustyard"));
+        assert_eq!(fs::read_to_string(file).unwrap(), current);
         fs::remove_dir_all(dir).ok();
     }
 

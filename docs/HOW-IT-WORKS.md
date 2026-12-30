@@ -25,9 +25,15 @@ registry/apps/*.toml ──(GitHub Actions)─────────▶ index.
 2. **Resolution.** For your OS and CPU, Rustyard picks a release asset by naming conventions: Rust target triples (`x86_64-pc-windows-msvc`), aliases (`amd64`, `arm64`, `darwin`, `win64`, `apple-silicon`), and formats. It skips checksums, signatures, source archives and debug symbols. When it cannot establish compatibility (for example an asset that does not state its architecture), it refuses to guess; CI then fails until a maintainer adds an `asset_pattern`.
 3. **Installation.** Downloads go to a private staging directory, are checked against a checksum, extracted with path-traversal and symlink protection, and moved into place atomically. A receipt records every file Rustyard created. Uninstall removes those files, and only if they are inside Rustyard's own directories.
 
+### Tools for your setup
+
+Discover suggests up to three missing tools from [developer packs](../crates/rustyard/assets/developer-packs.json) that include something you already have. Packs with more installed tools come first. The list uses the local catalog, receipts and apps Rustyard already detected. It sends no inventory anywhere. Open a suggestion to see the app, or choose **Not now** to hide the list until you restart Rustyard.
+
 ## Search
 
 The app and `rustyard search` search the registry on your computer, and rustyard.store runs the same search code in your browser, compiled to WebAssembly. The [REST API](API.md) and both [MCP servers](MCP.md) use that code too, so every surface ranks alike. A program you already use ("vscode", "grep") finds what replaces it. Other words are matched against apps' names, programs, categories, keywords and descriptions, and apps that match more of them come first.
+
+Press `F1` in the desktop app or open **Settings → Keyboard shortcuts** to see how to focus search and, on an app page, how to go back. Press `F1` or `Escape` to close the guide and continue typing where you left off.
 
 ### Features
 
@@ -79,6 +85,12 @@ Every surface runs the same search code on your device, and CI checks that the w
 | `rustyard compare <app>... [--features <f>,...]` | Puts 2 to 8 apps side by side, on the features given or every feature any of them has a claim for |
 
 All three take `--json`. In `compare`, "–" means no claim yet, not that the app lacks the feature. A claim stays "not checked" until a person has opened its page and agreed, whoever drafted it, and the table says so.
+
+## Developer packs
+
+In Discover, open a pack for Terminal, Git, Python or web APIs. Deselect any tools you do not want and choose **Review selection**. Rustyard skips tools it already manages or has detected on your computer. It shows the installation plan before you confirm, even for verified downloads, and keeps your existing command names.
+
+The [pack list](../crates/rustyard/assets/developer-packs.json) contains registry IDs. Each app still uses the normal installation and verification rules.
 
 ## Installation methods
 
@@ -147,15 +159,20 @@ When the old program is on your computer, you choose how the Rust app arrives:
 - **Install copy** installs it next to the old program and changes nothing else.
 
 ```
+rustyard replace eza --dry-run  # preview the command changes without installing or editing files
 rustyard replace eza            # `ls` opens eza
 rustyard replace eza --retire   # `ls` stops working and points to eza
 rustyard restore eza            # undo; eza stays installed
 rustyard install eza            # just a copy
 ```
 
+A preview uses the local registry. It shows which app would lose a command, proposed profile lines and any scripts Rustyard would regenerate. If the app is missing, the exact commands depend on what gets installed. PowerShell execution policy may prevent the profile or script from running. Check aliases and scripts that call the old command, especially before using `--retire`.
+
 The old program is never removed, and programs that use it keep getting it. Uninstalling the new app also gives the name back. "Replace all" skips partial alternatives and those with a caveat.
 
 It works in PowerShell, Bash, Zsh and Fish, in newly opened terminals, but not in Command Prompt. A PowerShell script you run from an open window shares that window's names. The new app may take different options than the old one.
+
+Run `rustyard check-replacements` to compare saved choices with the command targets, generated scripts and load lines in the detected profiles. It reports the first problem, such as a missing target, stale load line or unreadable receipt, and exits with a nonzero status. If there are no profiles to check or you set `RUSTYARD_HOME`, the command says it skipped that part. The check runs no commands and makes no repairs. It cannot tell whether a later alias or execution policy overrides a choice in your current shell.
 
 ## Oxidize
 
@@ -169,6 +186,8 @@ Rustyard asks package managers this only while **Use package managers on this co
 
 Auto-update is per application and off unless you turn it on (My apps has a checkbox). Only updates that are a verified, portable download needing no administrator rights install on their own; installers, unverified downloads and package-manager installs still ask. Rustyard runs no background service, so automatic updates happen when the app starts and while it is open (it looks once an hour), or when a scheduler you set up runs `rustyard update --auto`.
 
+Choose **Pause for 1 hour** under **Settings → Updates** or, when auto-update is on, in My apps. The pause applies to Rustyard itself, the apps you chose and scheduled `rustyard update --auto` runs. It survives a restart and leaves your choices intact. Checks, manual updates and updates already running continue. Choose **Resume now** to end the pause early. If Rustyard is open when the pause ends, it checks for updates again.
+
 On Windows, `rustyard self install` copies Rustyard to `%LOCALAPPDATA%\Programs\Rustyard` and adds a Start menu shortcut, an Installed apps entry and the folder on the user PATH, with no administrator rights. The Rustyard setup on the website (`rustyard-<tag>-<target>-setup.exe`) is the same program: under a file name with `setup` in it, it opens a small window with Install and Cancel, runs `self install` and offers to open the installed copy (a plain Windows dialog asks instead when that window cannot open, or when the setup starts while Narrator runs or another screen reader has told Windows that it does); `--silent` installs with no questions. `irm https://rustyard.store/install.ps1 | iex` downloads the version-less `rustyard-<target>-setup.exe` from the latest release, checks its SHA-256 and runs it with `--silent`. The installed copy updates itself in place, like a downloaded `rustyard.exe`. `rustyard self uninstall`, or Installed apps, removes all of it; `--apps` also removes the apps Rustyard installed, except those that came with an installer of their own: remove these under Installed apps. [Apps you had already](#updates) stay too.
 
 Rustyard tells you when a new version is out, and **Update** replaces a downloaded copy with the one from [Releases](https://github.com/rustyardorg/rustyard/releases) after checking its checksum and that it starts. To have that happen without asking, turn on "Update Rustyard automatically" in Settings (off by default). Versions before 0.3.2 cannot do this, so download 0.3.2 or later yourself. A `Rustyard.app` you downloaded on macOS is the exception: changing a file in it would break its signature, so Rustyard asks you to download the new app and put it in place of the old one. A copy from the Homebrew cask updates with one click: Rustyard runs `brew upgrade --cask rustyardorg/tap/rustyard`, or `brew upgrade --cask rustyard` for a copy from Homebrew's own cask repository (it reads the tap from Homebrew's install receipt), and checks that the new version came. While it runs, the banner shows what Homebrew prints: its download progress as a bar, the current step, and the latest lines, with the whole log a click away. Homebrew needs an administrator password only when you may not change `Rustyard.app` or `/Applications`. The banner says so before you start, and macOS asks for the password in a dialog that hands it straight to `sudo`. The command-line edition updates the same ways: a copy from `install.sh` replaces itself with the newest `rustyard-cli-*` download, and a copy from the `rustyard-cli` formula runs `brew upgrade rustyardorg/tap/rustyard-cli`. Copies installed with WinGet, the AUR, a `.deb` or `.rpm`, Nix or Cargo are updated there instead, and My apps gives the command to copy where there is one.
@@ -176,6 +195,36 @@ Rustyard tells you when a new version is out, and **Update** replaces a download
 An application Rustyard installed through a package manager shows up in My apps like any other, marked with the manager's name. **Update** asks that same manager for its newest version (`brew upgrade`, `winget upgrade`, `scoop update`, `flatpak update` and so on), never a download beside it. While it runs, Rustyard shows how far the manager is when the manager says so. On Windows, WinGet and Scoop open a console window of their own instead, where you can answer their questions. The new version shown comes from the project's releases, and the package manager can be a little behind. After it runs, Rustyard asks the manager which version it actually installed and records that, so an update the manager does not have yet says so and stays in My apps as an update.
 
 **Apps you had already.** When you let Rustyard manage an app your package manager had installed, its receipt says so, and the app stays yours: `rustyard self uninstall --apps` leaves it, and an agent cannot uninstall it. The same goes for package-manager apps from before Rustyard recorded who installed them. **Stop managing** in My apps, or `rustyard unmanage <app>`, makes Rustyard forget an app a package manager has. The app stays installed, and any old name it took over opens the original again.
+
+## Save a set of apps
+
+Use a separate TOML file for each machine or purpose.
+
+```sh
+rustyard export > work.toml
+rustyard sync --from work.toml --dry-run
+rustyard sync --from work.toml
+```
+
+A profile records app IDs and old command names. Rustyard skips system installer receipts, packages it cannot confirm it installed and apps or command choices missing from the local registry. It also skips apps blocked across all versions. Versions, download URLs, paths and settings stay on the original computer.
+
+```toml
+version = 1
+
+[[apps]]
+id = "eza"
+replace = ["ls"]
+
+[[apps]]
+id = "bat"
+retire = ["cat"]
+```
+
+Review the file before using it. Profiles must be regular files up to 1 MiB. The preview uses the local registry and lists missing apps and command changes. If a new app is missing from your registry, refresh it first with `rustyard sync`. The preview does not ask package managers which packages they have. When setting up a new replacement, a missing old command stops the sync before any apps are installed. Remove that command from this copy of the profile to continue.
+
+Applying a valid profile tries to refresh the registry, even when every app is already installed. If that fails, Rustyard warns and uses the cached registry. It checks all installation plans before starting the first install and asks for confirmation unless you pass `--yes`. In noninteractive use that flag is required. Profiles cannot run a system installer, adopt an existing package or take a command from another app. Declining an installation skips that app and its command choices.
+
+Applying a profile never removes unrelated apps or old names. It uses the versions available for this machine. If an installation fails, earlier installations remain. Command changes wait until the installations finish. Resolve the error and run the same command again to pick up where you left off. Avoid running other installs or replacements at the same time. If the generated shell files are out of date after a sync, run `rustyard list` to refresh them.
 
 ## Command line
 
@@ -244,6 +293,10 @@ The Worker is Rust compiled to WebAssembly: `worker/` is a thin shell around `cr
 
 ## Where files go
 
+In **My apps**, choose **Check sizes** to measure files installed directly by Rustyard. The total counts a file shared by hard links once, even across apps. Each app shows the size of its own files. **Largest first** sorts the list, and **Check again** refreshes the numbers. Filtering the list leaves the total for all apps in place.
+
+The figures use file lengths. Disk allocation, user data and caches outside the installation are excluded. Rustyard skips symbolic links. A partial size means some files could not be counted. System installers and package managers keep their own records, so their sizes are unknown.
+
 | | Windows | macOS | Linux |
 |---|---|---|---|
 | Programs on PATH | `%LOCALAPPDATA%\rustyard\bin` | `~/.local/bin` | `~/.local/bin` |
@@ -253,7 +306,7 @@ The Worker is Rust compiled to WebAssembly: `worker/` is a thin shell around `cr
 
 Set `RUSTYARD_HOME` to keep everything in one directory (portable mode). `rustyard path --add`, or **Add to PATH** in Settings, adds the bin directory to your PATH when it is not there yet; Rustyard never edits PATH without being asked.
 
-If another program runs when you type a managed command, try `rustyard path --conflicts`. It shows the first executable Rustyard finds on PATH alongside the managed one. It does not run either program. If Rustyard cannot tell whether the paths refer to the same file, it stops with an error. Shell aliases, functions and cached paths can change what your shell runs.
+If another program runs when you type a managed command, open **My apps** and choose **Check PATH** below the app list, or run `rustyard path --conflicts`. The check shows the first executable Rustyard finds on PATH alongside the managed one. It does not run either program. If Rustyard cannot tell whether the paths refer to the same file, it stops with an error. Shell aliases, functions and cached paths can change what your shell runs. If you change PATH outside Rustyard, reopen Rustyard to pick up the new environment.
 
 ## Known limitations
 

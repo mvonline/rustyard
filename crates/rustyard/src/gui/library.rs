@@ -5,6 +5,84 @@ const UPDATE_SLOT: f32 = 76.0;
 const AUTO_UPDATE_SLOT: f32 = 112.0;
 const STAR_SLOT: f32 = 76.0;
 
+#[derive(Default)]
+pub(super) struct Storage {
+    request: u64,
+    measuring: bool,
+    sizes: Option<install::storage::Sizes>,
+    pub(super) largest_first: bool,
+}
+
+impl Storage {
+    pub(super) fn invalidate(&mut self) {
+        *self = Self {
+            request: self.request,
+            ..Self::default()
+        };
+    }
+
+    pub(super) fn start(&mut self) -> Option<u64> {
+        if self.measuring {
+            return None;
+        }
+        self.request += 1;
+        self.measuring = true;
+        Some(self.request)
+    }
+
+    pub(super) fn finish(&mut self, request: u64, sizes: install::storage::Sizes) {
+        if self.measuring && self.request == request {
+            self.measuring = false;
+            self.sizes = Some(sizes);
+        }
+    }
+
+    fn controls(&self, t: I18n) -> Element<'static, Message> {
+        let label = if self.measuring {
+            t.library_storage_working()
+        } else if self.sizes.is_some() {
+            t.library_storage_again()
+        } else {
+            t.library_storage_check()
+        };
+        let summary = self.sizes.as_ref().map_or_else(
+            || t.library_storage_hint().to_string(),
+            |s| t.library_storage_total(storage_size(t, Some(&s.total))),
+        );
+        row![
+            small(t, label, style::secondary).on_press_maybe((!self.measuring).then_some(Message::MeasureStorage)),
+            muted(t, summary).size(13).width(FILL),
+            self.sizes.as_ref().filter(|s| s.by_app.len() > 1).map(|_| {
+                checkbox(self.largest_first)
+                    .label(t.library_storage_largest())
+                    .font(t.ui_font())
+                    .text_size(13)
+                    .on_toggle(Message::LargestFirst)
+            }),
+        ]
+        .spacing(12)
+        .align_y(Alignment::Center)
+        .into()
+    }
+}
+
+fn storage_size(t: I18n, size: Option<&install::storage::Size>) -> String {
+    let Some(s) = size.filter(|s| s.known_bytes().is_some()) else {
+        return t.library_storage_unknown().into();
+    };
+    let value = match s.bytes {
+        n @ 0..1_000 => t.library_storage_bytes(n),
+        n @ 1_000..1_000_000 => t.library_storage_kb(t.decimal(n as f64 / 1e3)),
+        n @ 1_000_000..1_000_000_000 => t.common_mb(t.decimal(n as f64 / 1e6)),
+        n => t.library_storage_gb(t.decimal(n as f64 / 1e9)),
+    };
+    if s.partial {
+        t.library_storage_partial(value)
+    } else {
+        value
+    }
+}
+
 fn slot<'a>(width: f32, content: Option<Element<'a, Message>>) -> Element<'a, Message> {
     match content {
         Some(c) => container(c).width(width).align_x(Alignment::End).into(),
@@ -55,6 +133,22 @@ fn notice<'a>(
 }
 
 impl Rustyard {
+    pub(super) fn auto_update_control(&self) -> (String, &'static str, Message) {
+        let t = self.t();
+        match self.pause_left {
+            Some(left) => (
+                t.settings_updates_paused(own::clock(left)),
+                t.settings_resume_updates(),
+                Message::PauseAutoUpdates(false),
+            ),
+            None => (
+                t.settings_auto_updates().into(),
+                t.settings_pause_updates(),
+                Message::PauseAutoUpdates(true),
+            ),
+        }
+    }
+
     pub(super) fn own_update_row(&self) -> Option<Element<'_, Message>> {
         let head = self.own_update_head()?;
         let t = self.t();
@@ -165,7 +259,11 @@ impl Rustyard {
             .filter(|r| q.is_empty() || r.name.to_lowercase().contains(&q) || r.id.contains(&q))
             .collect();
         let waiting = |r: &Receipt| !self.updates().iter().any(|u| u.id == r.id);
-        shown.sort_by_key(|r| (waiting(r), r.name.to_lowercase()));
+        let sizes = self.storage.sizes.as_ref().filter(|_| self.storage.largest_first);
+        shown.sort_by_cached_key(|r| {
+            let bytes = sizes.and_then(|s| s.by_app.get(&r.id)?.known_bytes());
+            (std::cmp::Reverse(bytes), waiting(r), r.name.to_lowercase())
+        });
         shown
     }
 
@@ -245,7 +343,7 @@ impl Rustyard {
         .padding([0, 14])
         .style(style::secondary)
         .on_press_maybe((!self.syncing).then_some(Message::Sync));
-        let row_width = if matches!(t.locale(), Locale::Ru | Locale::Tr | Locale::Uk) {
+        let row_width = if matches!(t.locale(), Locale::Ru | Locale::Tr | Locale::Uk | Locale::Vi) {
             880.0
         } else {
             760.0
@@ -281,6 +379,10 @@ impl Rustyard {
             .map(|u| u.id.clone())
             .collect();
         let mut col = column![top, self.own_update_row()].spacing(22);
+        if !self.config.auto_update.is_empty() || self.pause_left.is_some() {
+            let (title, label, action) = self.auto_update_control();
+            col = col.push(notice(t, title, None, Some((label.into(), Some(action))), None));
+        }
         if !waiting.is_empty() {
             let names: Vec<String> = self
                 .updates()
@@ -345,6 +447,9 @@ impl Rustyard {
                 ))
                 .into();
         }
+        if self.receipts.iter().any(|r| matches!(r.method, Method::Managed { .. })) {
+            col = col.push(self.storage.controls(t));
+        }
         let shown = self.installed_shown();
         if shown.is_empty() && unmanaged.is_none() {
             col = col.push(muted(t, t.library_no_match(&self.installed_query)).size(14));
@@ -365,7 +470,7 @@ impl Rustyard {
                         Method::Package { .. } => false,
                     };
                     actions = actions.push(slot(
-                        if matches!(t.locale(), Locale::Ru | Locale::Tr | Locale::Uk) {
+                        if matches!(t.locale(), Locale::Ru | Locale::Tr | Locale::Uk | Locale::Vi) {
                             140.0
                         } else {
                             AUTO_UPDATE_SLOT
@@ -399,7 +504,7 @@ impl Rustyard {
                         }),
                     ));
                     actions = actions.push(slot(
-                        if matches!(t.locale(), Locale::Ru | Locale::Tr | Locale::Uk) {
+                        if matches!(t.locale(), Locale::Ru | Locale::Tr | Locale::Uk | Locale::Vi) {
                             92.0
                         } else {
                             UPDATE_SLOT
@@ -458,6 +563,10 @@ impl Rustyard {
                     column![
                         name,
                         how,
+                        self.storage
+                            .sizes
+                            .as_ref()
+                            .map(|sizes| { muted(t, storage_size(t, sizes.by_app.get(&r.id))).size(12.5) }),
                         (!r.replaces.is_empty()).then(|| self.replaced(r)),
                         self.index
                             .block(&r.id, Some(&r.version), r.sha256.as_deref())
@@ -486,23 +595,88 @@ impl Rustyard {
             col = col.push(list(list_rows, [12, 8]));
         }
         col = col.push(unmanaged);
-        if !pathenv::bin_on_path(&self.paths) && self.receipts.iter().any(|r| !r.executables.is_empty()) {
-            col = col.push(
+        if self.receipts.iter().any(|r| !r.executables.is_empty()) {
+            col = col.push(self.path_section());
+        }
+        col.into()
+    }
+
+    fn path_section(&self) -> Element<'_, Message> {
+        let t = self.t();
+        let dir = self.paths.bin.display();
+        let note = |s| muted(t, s).size(13).width(FILL).wrapping(text::Wrapping::WordOrGlyph);
+        if matches!(self.path_check, PathCheck::Idle) && !pathenv::bin_on_path(&self.paths) {
+            return column![
                 row![
-                    muted(t, t.library_path_missing(self.paths.bin.display()))
-                        .size(13)
-                        .width(FILL),
+                    note(t.library_path_missing(dir)),
                     small(t, t.common_add_to_path(), style::secondary).on_press(Message::AddPath)
                 ]
                 .spacing(12)
                 .align_y(Alignment::Center),
-            );
-            if let Some(s) = &self.path_status {
-                col = col.push(muted(t, s.clone()).size(12.5));
-            }
-        } else if self.receipts.iter().any(|r| !r.executables.is_empty()) {
-            col = col.push(faint(t, t.library_path_present(self.paths.bin.display())).size(12.5));
+                self.path_status.as_ref().map(|s| muted(t, s.as_str()).size(12.5))
+            ]
+            .spacing(8)
+            .into();
         }
-        col.into()
+        if !self
+            .receipts
+            .iter()
+            .any(|r| matches!(r.method, Method::Managed { .. }) && !r.executables.is_empty())
+        {
+            return faint(t, t.library_path_present(dir)).size(12.5).into();
+        }
+        let label = match self.path_check {
+            PathCheck::Idle => t.library_check_path(),
+            PathCheck::Checking(_) => t.library_checking(),
+            PathCheck::Done(_) => t.library_check_again(),
+        };
+        let summary = match &self.path_check {
+            PathCheck::Done(Err(error)) => dialog::warn(t, t.library_path_error(error)),
+            PathCheck::Done(Ok(report)) if report.checked == 0 => muted(t, t.library_path_empty()),
+            PathCheck::Done(Ok(report)) if report.conflicts.is_empty() => muted(t, t.library_path_clear()),
+            _ => muted(t, t.library_path_present(dir)),
+        };
+        let mut section = column![
+            row![
+                summary.size(13).width(FILL).wrapping(text::Wrapping::WordOrGlyph),
+                small(t, label, style::secondary)
+                    .on_press_maybe((!matches!(self.path_check, PathCheck::Checking(_))).then_some(Message::CheckPath))
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center)
+        ]
+        .spacing(10);
+        if let PathCheck::Done(Ok(report)) = &self.path_check
+            && report.checked > 0
+        {
+            if !report.conflicts.is_empty() {
+                let conflicts = report
+                    .conflicts
+                    .iter()
+                    .map(|r| {
+                        column![
+                            dialog::warn(t, t.library_path_conflict(&r.command))
+                                .size(14)
+                                .wrapping(text::Wrapping::WordOrGlyph),
+                            note(t.library_path_first(r.first.display())),
+                            note(t.library_path_managed(r.managed.display()))
+                        ]
+                        .spacing(4)
+                        .into()
+                    })
+                    .collect();
+                section = section.push(list(conflicts, [12, 14]));
+            }
+            section = section.push(faint(t, t.library_path_shell()).size(12.5));
+        }
+        section.into()
     }
+}
+
+pub(super) type PathResult = Result<pathenv::PathReport, String>;
+
+pub(super) enum PathCheck {
+    Idle,
+    Checking(Instant),
+    Done(PathResult),
 }

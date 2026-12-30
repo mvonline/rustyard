@@ -75,8 +75,21 @@ fn installed_with<'a>(
         .filter(|a| a.manifest.kind == Kind::Application)
         .collect();
     let mut found = Installed::default();
+    let mut listed_with_binstall = false;
     for &m in Manager::preference(host.platform.os) {
-        let pkgs: Vec<&str> = left.iter().filter_map(|a| a.manifest.package(m)).collect();
+        let pkgs: Vec<&str> = left
+            .iter()
+            .filter_map(|a| {
+                let package = a.manifest.package(m)?;
+                if listed_with_binstall
+                    && m == Manager::Cargo
+                    && a.manifest.package(Manager::CargoBinstall) == Some(package)
+                {
+                    return None;
+                }
+                Some(package)
+            })
+            .collect();
         if pkgs.is_empty() || !host.managers().contains(&m) {
             continue;
         }
@@ -84,6 +97,7 @@ fn installed_with<'a>(
             found.unanswered.push(m);
             continue;
         };
+        listed_with_binstall |= m == Manager::CargoBinstall;
         left.retain(|a| {
             let package = a.manifest.package(m).filter(|p| have.contains(p));
             found.present.extend(package.map(|p| Present {
@@ -176,21 +190,31 @@ fn installed_apps() -> HashMap<String, PathBuf> {
     } else if cfg!(target_os = "macos") {
         (vec!["/Applications".into(), home.join("Applications")], "app")
     } else {
-        let dirs = vec![
-            "/usr/share/applications".into(),
-            "/usr/local/share/applications".into(),
-            home.join(".local/share/applications"),
-            "/var/lib/flatpak/exports/share/applications".into(),
-            home.join(".local/share/flatpak/exports/share/applications"),
-            "/var/lib/snapd/desktop/applications".into(),
-        ];
-        (dirs, "desktop")
+        let data_dirs = std::env::var_os("XDG_DATA_DIRS").unwrap_or_default();
+        (desktop_dirs(dirs::data_dir(), &data_dirs), "desktop")
     };
     let mut found = HashMap::new();
     for d in dirs {
         collect(&d, ext, 3, &mut found);
     }
     found
+}
+
+fn desktop_dirs(data_home: Option<PathBuf>, data_dirs: &std::ffi::OsStr) -> Vec<PathBuf> {
+    let data_home = data_home.filter(|d| d.is_absolute());
+    let mut roots: Vec<_> = std::env::split_paths(data_dirs).filter(|d| d.is_absolute()).collect();
+    if roots.is_empty() {
+        roots = vec!["/usr/local/share".into(), "/usr/share".into()];
+    }
+    let mut dirs: Vec<_> = data_home.iter().chain(&roots).map(|d| d.join("applications")).collect();
+    if let Some(home) = data_home {
+        dirs.push(home.join("flatpak/exports/share/applications"));
+    }
+    dirs.push("/var/lib/flatpak/exports/share/applications".into());
+    dirs.push("/var/lib/snapd/desktop/applications".into());
+    let mut seen = HashSet::new();
+    dirs.retain(|d| seen.insert(d.clone()));
+    dirs
 }
 
 fn collect(dir: &Path, ext: &str, depth: u8, found: &mut HashMap<String, PathBuf>) {
@@ -320,6 +344,37 @@ mod tests {
     }
 
     #[test]
+    fn cargo_does_not_repeat_the_same_install_list() {
+        use Manager::{Cargo, CargoBinstall};
+
+        let index = Index::parse(bundled().as_bytes()).unwrap();
+        let mut app = index.app("ripgrep").unwrap().clone();
+        app.manifest.packages = [("cargo".into(), "ripgrep".into())].into();
+        let host = Host::with_managers(crate::platform::Platform::TARGETS[0], vec![CargoBinstall, Cargo]);
+
+        let asked = std::cell::RefCell::new(Vec::new());
+        let missing = installed_with([&app], &host, |m, _| {
+            asked.borrow_mut().push(m);
+            Ok(Vec::new())
+        });
+        assert!(missing.present.is_empty());
+        assert_eq!(*asked.borrow(), [CargoBinstall]);
+
+        let retry = installed_with([&app], &host, |m, pkgs| match m {
+            CargoBinstall => Err(TimedOut),
+            _ => Ok(pkgs.to_vec()),
+        });
+        assert_eq!(retry.unanswered, [CargoBinstall]);
+        assert_eq!(retry.present[0].manager, Cargo);
+
+        app.manifest.packages.insert("cargo-binstall".into(), "another".into());
+        let distinct = installed_with([&app], &host, |_, pkgs| {
+            Ok(pkgs.iter().copied().filter(|p| *p == "ripgrep").collect())
+        });
+        assert_eq!(distinct.present[0].manager, Cargo);
+    }
+
+    #[test]
     fn detects_apps_that_are_not_on_path() {
         let mut index = Index::parse(bundled().as_bytes()).unwrap();
         let inc = index.incumbents.iter_mut().find(|i| i.id == "teamviewer").unwrap();
@@ -405,6 +460,54 @@ mod tests {
         std::fs::write(dir.join("python3.13.exe"), "").unwrap();
         assert_eq!(find("python"), Some(dir.join("python.exe")));
         assert_eq!(find("python3"), Some(dir.join("python3.exe")));
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn app_menus_follow_the_desktop_data_path() {
+        let root = crate::archive::tests::temp_dir("desktop data");
+        let home = root.join("my data");
+        let profile = root.join(".nix-profile/share");
+        let search = std::env::join_paths([Path::new("relative"), &profile, &home, &profile]).unwrap();
+        let dirs = desktop_dirs(Some(home.clone()), &search);
+        let own = home.join("applications");
+        let shared = profile.join("applications");
+        let exports = home.join("flatpak/exports/share");
+        let flatpak = PathBuf::from("/var/lib/flatpak/exports/share/applications");
+        let snap = PathBuf::from("/var/lib/snapd/desktop/applications");
+        assert_eq!(
+            dirs,
+            [
+                own.clone(),
+                shared.clone(),
+                exports.join("applications"),
+                flatpak.clone(),
+                snap.clone()
+            ]
+        );
+        let listed = std::env::join_paths([profile, exports.join("")]).unwrap();
+        assert_eq!(desktop_dirs(Some(home), &listed), dirs);
+
+        for dir in [&own, &shared] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("Code.desktop"), "[Desktop Entry]\nName=Code\n").unwrap();
+        }
+        std::fs::write(shared.join("Zed.desktop"), "[Desktop Entry]\nName=Zed\n").unwrap();
+        let mut found = HashMap::new();
+        for dir in dirs.iter().filter(|d| d.starts_with(&root)) {
+            collect(dir, "desktop", 3, &mut found);
+        }
+        assert_eq!(found["code"], own.join("Code.desktop"));
+        assert_eq!(found["zed"], shared.join("Zed.desktop"));
+        let defaults = [
+            PathBuf::from("/usr/local/share/applications"),
+            PathBuf::from("/usr/share/applications"),
+            flatpak,
+            snap,
+        ];
+        assert_eq!(desktop_dirs(None, std::ffi::OsStr::new("")), defaults);
+        let relative = std::ffi::OsStr::new("relative");
+        assert_eq!(desktop_dirs(Some(relative.into()), relative), defaults);
         std::fs::remove_dir_all(root).ok();
     }
 

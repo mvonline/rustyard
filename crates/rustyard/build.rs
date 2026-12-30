@@ -13,6 +13,7 @@ fn main() {
     println!("cargo:rerun-if-changed=locales/ru.toml");
     println!("cargo:rerun-if-changed=locales/tr.toml");
     println!("cargo:rerun-if-changed=locales/uk.toml");
+    println!("cargo:rerun-if-changed=locales/vi.toml");
     // EXTERNAL: Windows takes a program's icon, version details and manifest from inside the .exe.
     #[cfg(windows)]
     if std::env::var_os("CARGO_CFG_WINDOWS").is_some() {
@@ -34,17 +35,19 @@ fn generate_i18n() {
     let manifest_dir = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let locales_dir = manifest_dir.join("locales");
     let en = load_catalog(&locales_dir.join("en.toml"));
-    let zh = load_catalog(&locales_dir.join("zh-CN.toml"));
-    let ja = load_catalog(&locales_dir.join("ja.toml"));
-    let ru = load_catalog(&locales_dir.join("ru.toml"));
-    let tr = load_catalog(&locales_dir.join("tr.toml"));
-    let uk = load_catalog(&locales_dir.join("uk.toml"));
+    let zh = load_translation(&locales_dir.join("zh-CN.toml"));
+    let ja = load_translation(&locales_dir.join("ja.toml"));
+    let ru = load_translation(&locales_dir.join("ru.toml"));
+    let tr = load_translation(&locales_dir.join("tr.toml"));
+    let uk = load_translation(&locales_dir.join("uk.toml"));
+    let vi = load_translation(&locales_dir.join("vi.toml"));
 
     validate_keys(&en, &zh, "zh-CN.toml");
     validate_keys(&en, &ja, "ja.toml");
     validate_keys(&en, &ru, "ru.toml");
     validate_keys(&en, &tr, "tr.toml");
     validate_keys(&en, &uk, "uk.toml");
+    validate_keys(&en, &vi, "vi.toml");
 
     let mut out = String::new();
     let mut missing_zh = Vec::new();
@@ -52,6 +55,7 @@ fn generate_i18n() {
     let mut missing_ru = Vec::new();
     let mut missing_tr = Vec::new();
     let mut missing_uk = Vec::new();
+    let mut missing_vi = Vec::new();
 
     out.push_str("#[allow(dead_code)]\nimpl I18n {\n");
     for (key, en_val) in &en {
@@ -136,6 +140,21 @@ fn generate_i18n() {
             }
         };
 
+        let vi_val = match vi.get(key) {
+            Some(v) => {
+                let vi_params = extract_placeholders(v, "vi.toml", key);
+                let vi_set: BTreeSet<&str> = vi_params.iter().map(String::as_str).collect();
+                if vi_set != en_set {
+                    panic!("placeholder mismatch for `{key}` in vi.toml: expected {en_set:?}, got {vi_set:?}");
+                }
+                v.as_str()
+            }
+            None => {
+                missing_vi.push(key.as_str());
+                en_val.as_str()
+            }
+        };
+
         if params.is_empty() {
             let _ = writeln!(out, "    pub(super) fn {key}(self) -> &'static str {{");
             let _ = writeln!(out, "        match self.locale {{");
@@ -145,6 +164,7 @@ fn generate_i18n() {
             let _ = writeln!(out, "            Locale::Ru => {:?},", unescape_braces(ru_val));
             let _ = writeln!(out, "            Locale::Tr => {:?},", unescape_braces(tr_val));
             let _ = writeln!(out, "            Locale::Uk => {:?},", unescape_braces(uk_val));
+            let _ = writeln!(out, "            Locale::Vi => {:?},", unescape_braces(vi_val));
             let _ = writeln!(out, "        }}");
             let _ = writeln!(out, "    }}");
         } else {
@@ -157,17 +177,19 @@ fn generate_i18n() {
             let _ = writeln!(out, "            Locale::Ru => format!({:?}),", ru_val);
             let _ = writeln!(out, "            Locale::Tr => format!({:?}),", tr_val);
             let _ = writeln!(out, "            Locale::Uk => format!({:?}),", uk_val);
+            let _ = writeln!(out, "            Locale::Vi => format!({:?}),", vi_val);
             let _ = writeln!(out, "        }}");
             let _ = writeln!(out, "    }}");
         }
     }
     out.push_str("}\n");
 
-    write_missing_const(&mut out, "MISSING_ZH_CN", &missing_zh);
-    write_missing_const(&mut out, "MISSING_JA", &missing_ja);
-    write_missing_const(&mut out, "MISSING_RU", &missing_ru);
-    write_missing_const(&mut out, "MISSING_TR", &missing_tr);
-    write_missing_const(&mut out, "MISSING_UK", &missing_uk);
+    report_missing("zh-CN.toml", &missing_zh);
+    report_missing("ja.toml", &missing_ja);
+    report_missing("ru.toml", &missing_ru);
+    report_missing("tr.toml", &missing_tr);
+    report_missing("uk.toml", &missing_uk);
+    report_missing("vi.toml", &missing_vi);
 
     let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
     fs::write(out_dir.join("i18n_catalog.rs"), out).expect("write i18n_catalog.rs");
@@ -176,6 +198,12 @@ fn generate_i18n() {
 fn load_catalog(path: &Path) -> BTreeMap<String, String> {
     let text = fs::read_to_string(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
     toml::from_str(&text).unwrap_or_else(|e| panic!("parse {}: {e}", path.display()))
+}
+
+fn load_translation(path: &Path) -> BTreeMap<String, String> {
+    let mut catalog = load_catalog(path);
+    catalog.retain(|_, text| !text.trim().is_empty());
+    catalog
 }
 
 fn validate_keys(en: &BTreeMap<String, String>, other: &BTreeMap<String, String>, file: &str) {
@@ -234,14 +262,11 @@ fn unescape_braces(template: &str) -> String {
     template.replace("{{", "{").replace("}}", "}")
 }
 
-fn write_missing_const(out: &mut String, name: &str, missing: &[&str]) {
-    let _ = writeln!(out, "#[allow(dead_code)]");
-    let _ = write!(out, "const {name}: &[&str] = &[");
-    for (i, key) in missing.iter().enumerate() {
-        if i > 0 {
-            out.push_str(", ");
-        }
-        let _ = write!(out, "{key:?}");
+fn report_missing(file: &str, missing: &[&str]) {
+    if !missing.is_empty() {
+        println!(
+            "cargo:warning={file} has no text for these keys, so they show in English: {}",
+            missing.join(", ")
+        );
     }
-    out.push_str("];\n");
 }

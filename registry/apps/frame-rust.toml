@@ -14,3 +14,7 @@ keywords = ["wallpaper", "live-wallpaper", "desktop", "wallpaper-engine", "live2
 type = "zip"
 asset_pattern = "frame-rust-*-win64-portable.zip"
 arches = ["x86_64"]
+
+[install.macos]
+type = "dmg"
+url = "https://github.com/ExorTek/frame-rust-for-mac/releases/latest/download/frame-rust-macos-universal.dmg"

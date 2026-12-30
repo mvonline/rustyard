@@ -1,0 +1,12 @@
+name = "RustyHub"
+repository = "https://github.com/lKuroiKage/RustyHub"
+category = "system"
+icon = "https://raw.githubusercontent.com/lKuroiKage/RustyHub/HEAD/images/icon.png"
+binaries = ["rustyhub"]
+gui = true
+keywords = ["mods", "tray", "dashboard", "customization", "app launcher", "windows 11"]
+
+[install.windows]
+type = "zip"
+asset_pattern = "RustyHub-*-x86_64-pc-windows-msvc.zip"
+arches = ["x86_64"]

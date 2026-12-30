@@ -11,6 +11,7 @@ mod restart;
 mod running;
 #[cfg(test)]
 mod running_tests;
+pub mod storage;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -23,7 +24,8 @@ use place::*;
 pub(crate) use place::{make_executable, rename_patiently};
 pub(crate) use plan::download_action;
 pub use plan::{
-    Action, Asks, Check, Host, PackageJob, Plan, adopt, no_answer, plan, plan_asking, plan_for, plan_for_asking,
+    Action, Asks, Check, CheckCopy, Host, PackageJob, Plan, adopt, copy_error, no_answer, plan, plan_asking, plan_for,
+    plan_for_asking, plan_for_checking,
 };
 #[cfg(test)]
 use plan::{adopt_if_present, adopting, plan_with};
@@ -33,10 +35,10 @@ use crate::archive::{self, Extracted};
 use crate::assets::{self, Asset, Filter, Format, Resolution};
 use crate::config::Config;
 use crate::console;
-use crate::manifest::{Kind, Source, url_file_name};
+use crate::manifest::{Kind, Source, is_valid_id, url_file_name};
 use crate::oxidize::Present;
 use crate::paths::Paths;
-use crate::pkgmgr::{CommandLine, Manager, Task, TimedOut, which};
+use crate::pkgmgr::{CommandLine, CopyError, Manager, Task, TimedOut, which};
 use crate::platform::{Os, Platform};
 use crate::policy::Block;
 use crate::receipts::{self, InstalledBy, Method, Receipt, Verification};
@@ -113,11 +115,32 @@ pub fn tidy(paths: &Paths) {
     tidy_at(paths, receipts::now());
 }
 
+fn staged_at(name: &str) -> Option<u64> {
+    fn suffix(name: &str) -> Option<(&str, u64)> {
+        let (prefix, digits) = name.rsplit_once('-')?;
+        if digits != "0" && digits.starts_with(['0', '+']) {
+            return None;
+        }
+        Some((prefix, digits.parse().ok()?))
+    }
+
+    let (prefix, time) = suffix(name)?;
+    let (owner, number) = suffix(prefix)?;
+    if time < 1_000_000_000 || number > u64::from(u32::MAX) {
+        return None;
+    }
+    if number > 0 && is_valid_id(owner) {
+        return Some(time);
+    }
+    let (id, pid) = suffix(owner)?;
+    (is_valid_id(id) && (1..=u64::from(u32::MAX)).contains(&pid)).then_some(time)
+}
+
 fn tidy_at(paths: &Paths, now: u64) {
     let old = |time: u64, max: u64| now.saturating_sub(time) > max;
     for e in fs::read_dir(&paths.staging).into_iter().flatten().flatten() {
-        let started = e.file_name().to_str().and_then(|n| n.rsplit('-').next()?.parse().ok());
-        if started.is_some_and(|t| old(t, STAGE_MAX_AGE)) {
+        let started = e.file_name().to_str().and_then(staged_at);
+        if started.is_some_and(|t| old(t, STAGE_MAX_AGE)) && e.file_type().is_ok_and(|t| t.is_dir()) {
             let _ = remove_path(&e.path());
         }
     }
@@ -342,12 +365,12 @@ pub fn complete(
         Action::Package { manager, package, job } => {
             if let Some(task) = job.task() {
                 let cmd = manager.command(task, package)?;
-                check_copy(*job, &plan.name, *manager, || manager.has_installed(package))?;
+                check_copy(*job, &plan.name, *manager, || manager.matching_copy(package))?;
                 progress(Progress::Run(cmd.display()));
                 let console = console.fit_for(*manager, host.platform.os);
                 run_manager(&cmd, console, paths, progress)?;
             } else {
-                check_copy(*job, &plan.name, *manager, || manager.has_installed(package))?;
+                check_copy(*job, &plan.name, *manager, || manager.matching_copy(package))?;
             }
             // EXTERNAL: a package manager can be behind the project's latest release.
             let version = manager.installed_version(package).unwrap_or(base.version.clone());
@@ -606,12 +629,12 @@ fn check_copy(
     job: PackageJob,
     name: &str,
     manager: Manager,
-    have: impl FnOnce() -> std::result::Result<bool, TimedOut>,
+    have: impl FnOnce() -> std::result::Result<bool, CopyError>,
 ) -> Result<()> {
-    let has = match job {
-        PackageJob::Update => return Ok(()),
-        PackageJob::Install | PackageJob::Adopt => have().map_err(|TimedOut| Error::new(no_answer(manager, name)))?,
-    };
+    if job == PackageJob::Update && !matches!(manager, Manager::Cargo | Manager::CargoBinstall) {
+        return Ok(());
+    }
+    let has = plan::checked_copy(manager, name, job, have())?;
     match (job, has) {
         (PackageJob::Install, true) => bail!(
             "{name} is already installed with {0}, but not by Rustyard. Install it again in Rustyard to let Rustyard manage it.",

@@ -225,12 +225,23 @@ impl Rustyard {
     }
 
     pub(super) fn auto_update_all(&mut self) -> Task<Message> {
+        if self.config.auto_update_pause_left().is_some() {
+            return Task::none();
+        }
         let own = if self.config.auto_update.contains(self_update::ID) && self.own_managed().is_none() {
             self.update_self()
         } else {
             Task::none()
         };
         Task::batch([own, self.auto_update()])
+    }
+
+    fn resume_auto_updates(&mut self) -> Task<Message> {
+        if self.config.auto_update.is_empty() {
+            return Task::none();
+        }
+        self.auto_updated = false;
+        self.sync()
     }
 
     pub(super) fn save_config(&mut self) {
@@ -242,6 +253,14 @@ impl Rustyard {
 
     fn planned(&mut self, ids: &[String]) {
         self.busy.retain(|id, s| *s != "Preparing…" || !ids.contains(id));
+    }
+
+    fn pack_plan_available(&self, plan: &Plan) -> bool {
+        self.index.block(&plan.id, Some(&plan.version), plan.sha256()).is_none()
+            && self
+                .index
+                .app(&plan.id)
+                .is_some_and(|app| self.pack_status(app) == packs::Status::Available)
     }
 
     fn ask(&mut self, dialog: Dialog) -> Task<Message> {
@@ -287,6 +306,7 @@ impl Rustyard {
     fn receipt_gone(&mut self, id: &str, res: Result<String, String>) -> Task<Message> {
         self.busy.remove(id);
         self.plans.remove(id);
+        self.storage.invalidate();
         self.receipts = receipts::load_all(&self.paths);
         self.refresh_updates();
         match res {
@@ -363,7 +383,7 @@ impl Rustyard {
             let receipt = installed.iter().find(|r| r.id == app.id());
             if let Some(here) = Self::copy_to_manage(&config, receipt, &present, app)
                 && let Some(managed) =
-                    Self::manage_or_stop_in(locale, app, here, here.manager.has_installed(&here.package), &pulled)
+                    Self::manage_or_stop_in(locale, app, here, here.manager.matching_copy(&here.package), &pulled)
             {
                 return managed;
             }
@@ -376,7 +396,7 @@ impl Rustyard {
     pub(super) fn manage_or_stop(
         app: &App,
         here: &oxidize::Present,
-        has: Result<bool, rustyard_core::pkgmgr::TimedOut>,
+        has: Result<bool, rustyard_core::pkgmgr::CopyError>,
         pulled: &[rustyard_core::policy::Block],
     ) -> Option<Result<Plan, String>> {
         Self::manage_or_stop_in(Locale::En, app, here, has, pulled)
@@ -386,13 +406,14 @@ impl Rustyard {
         locale: Locale,
         app: &App,
         here: &oxidize::Present,
-        has: Result<bool, rustyard_core::pkgmgr::TimedOut>,
+        has: Result<bool, rustyard_core::pkgmgr::CopyError>,
         pulled: &[rustyard_core::policy::Block],
     ) -> Option<Result<Plan, String>> {
+        use rustyard_core::pkgmgr::CopyError;
         match has {
             Ok(true) => Some(install::adopt(app, here, pulled).map_err(|e| dates::in_text_in(locale, &e.to_string()))),
-            Ok(false) => None,
-            Err(rustyard_core::pkgmgr::TimedOut) => Some(Err(install::no_answer(here.manager, &app.manifest.name))),
+            Ok(false) | Err(CopyError::OtherSource) => None,
+            Err(e) => Some(Err(install::copy_error(here.manager, &app.manifest.name, e))),
         }
     }
 
@@ -448,6 +469,22 @@ impl Rustyard {
                 return to_top();
             }
             Message::Onboard(act) => return self.walk_update(act),
+            Message::ShowPack(index) => self.toggle_pack(index),
+            Message::PickTool(id, checked) => {
+                if let Some(selection) = &mut self.pack {
+                    if checked {
+                        selection.ids.insert(id);
+                    } else {
+                        selection.ids.remove(&id);
+                    }
+                }
+            }
+            Message::ReviewPack => {
+                let ids = self.picked_tools();
+                if !ids.is_empty() {
+                    return self.update(Message::Install(ids, Intent::Pack));
+                }
+            }
             Message::Sort(s) => {
                 self.sort = s;
                 self.shown = PAGE;
@@ -502,12 +539,33 @@ impl Rustyard {
                     return self.auto_update_all();
                 }
             }
+            Message::PauseAutoUpdates(pause) => {
+                self.pause_left = pause.then_some(Duration::from_secs(60 * 60));
+                self.config.auto_update_paused_until = self
+                    .pause_left
+                    .map(|left| rustyard_core::policy::now_secs() + left.as_secs());
+                self.save_config();
+                if !pause {
+                    return self.resume_auto_updates();
+                }
+            }
+            Message::AutoUpdateTimer => {
+                self.pause_left = self.config.auto_update_pause_left();
+                if self.config.auto_update_paused_until.is_some() && self.pause_left.is_none() {
+                    self.config.auto_update_paused_until = None;
+                    return self.resume_auto_updates();
+                }
+            }
             Message::AutoPlans(ids, plans) => {
                 self.planned(&ids);
+                if self.config.auto_update_pause_left().is_some() {
+                    return Task::none();
+                }
                 let mut errors = Vec::new();
                 let (ready, held): (Vec<Plan>, Vec<Plan>) = plans
                     .into_iter()
                     .filter_map(|p| p.map_err(|e| errors.push(e)).ok())
+                    .filter(|p| self.config.auto_update.contains(&p.id))
                     .partition(install::unattended);
                 let t = self.t();
                 let mut parts = Vec::new();
@@ -525,7 +583,7 @@ impl Rustyard {
                     );
                     if !text.ends_with(['.', '!', '?', '。', '！', '？']) {
                         text.push(match self.locale() {
-                            Locale::En | Locale::Ru | Locale::Tr | Locale::Uk => '.',
+                            Locale::En | Locale::Ru | Locale::Tr | Locale::Uk | Locale::Vi => '.',
                             Locale::ZhCn | Locale::Ja => '。',
                         });
                     }
@@ -549,7 +607,27 @@ impl Rustyard {
                 return to_top();
             }
             Message::FilterInstalled(q) => self.installed_query = q,
+            Message::MeasureStorage => {
+                if let Some(request) = self.storage.start() {
+                    let paths = self.paths.clone();
+                    let installed = self.receipts.clone();
+                    return work(
+                        move || install::storage::measure(&paths, &installed),
+                        move |sizes| Message::StorageMeasured(request, sizes),
+                    );
+                }
+            }
+            Message::StorageMeasured(request, sizes) => self.storage.finish(request, sizes),
+            Message::LargestFirst(on) => self.storage.largest_first = on,
             Message::Escape => return self.escape(),
+            Message::ToggleShortcuts => {
+                if matches!(self.dialog, Some(Dialog::Shortcuts)) {
+                    return self.update(Message::Cancel);
+                }
+                if !self.modal() && self.walk.is_none() && self.language_menu.is_none() {
+                    self.dialog = Some(Dialog::Shortcuts);
+                }
+            }
             Message::FocusSearch if self.modal() || self.walk.is_some() => {}
             Message::FocusSearch => {
                 let id = iced::widget::Id::new(SEARCH);
@@ -689,7 +767,9 @@ impl Rustyard {
             }
             Message::Renamed(id, r) => {
                 self.busy.remove(&id);
+                self.storage.invalidate();
                 self.receipts = receipts::load_all(&self.paths);
+                self.path_check = library::PathCheck::Idle;
                 match r {
                     Ok(m) => self.notify(m, false),
                     Err(e) => self.notify(e, true),
@@ -702,11 +782,22 @@ impl Rustyard {
                 let mut errors = Vec::new();
                 for p in plans {
                     match p {
+                        Ok(p) if intent == Intent::Pack && p.adopts() => {
+                            if self.config.use_package_managers && self.receipt(&p.id).is_none() {
+                                self.plans.insert(p.id.clone(), Ok(p));
+                            }
+                        }
                         Ok(p) => ok.push(p),
                         Err(e) => errors.push(e),
                     }
                 }
                 self.planned(&ids);
+                if intent == Intent::Pack {
+                    ok.retain(|p| self.pack_plan_available(p));
+                    if ok.is_empty() && errors.is_empty() {
+                        self.notify(self.t().pack_nothing_to_install(), false);
+                    }
+                }
                 if !errors.is_empty() {
                     self.notify(errors.join("\n"), true);
                 }
@@ -722,7 +813,9 @@ impl Rustyard {
                         })
                         .collect();
                     let replace = intent == Intent::Replace && rows.iter().any(takeover::Row::open);
-                    if let Some((add_path, takeovers)) = self.no_questions(&ok, &rows, replace, blocked.as_deref()) {
+                    if intent != Intent::Pack
+                        && let Some((add_path, takeovers)) = self.no_questions(&ok, &rows, replace, blocked.as_deref())
+                    {
                         return self.run_plans(ok, intent == Intent::Update, add_path, takeovers, false);
                     }
                     let mut choices = replace.then(|| Choices::new(rows));
@@ -731,7 +824,7 @@ impl Rustyard {
                     }
                     return self.ask(Dialog::Install {
                         plans: ok,
-                        update: intent == Intent::Update,
+                        intent,
                         add_path: !pathenv::bin_on_path(&self.paths),
                         choices,
                         blocked,
@@ -748,15 +841,23 @@ impl Rustyard {
                 }
             }
             Message::Confirm => match self.dialog.take() {
+                Some(Dialog::Shortcuts) => return self.show_next(),
                 Some(Dialog::Install {
-                    plans,
-                    update,
+                    mut plans,
+                    intent,
                     add_path,
                     choices,
                     ..
                 }) => {
+                    if intent == Intent::Pack {
+                        plans.retain(|p| self.pack_plan_available(p));
+                        if plans.is_empty() {
+                            self.notify(self.t().pack_nothing_to_install(), false);
+                            return self.show_next();
+                        }
+                    }
                     let takeovers = choices.map(|c| c.takeovers()).unwrap_or_default();
-                    return self.run_plans(plans, update, add_path, takeovers, true);
+                    return self.run_plans(plans, intent == Intent::Update, add_path, takeovers, true);
                 }
                 Some(Dialog::Replace { choices, .. }) => {
                     let Some((id, names, mode)) = choices.takeovers().into_iter().next() else {
@@ -849,6 +950,7 @@ impl Rustyard {
                 {
                     line = t.actions_now_manages(&r.name);
                 }
+                self.storage.invalidate();
                 self.receipts = receipts::load_all(&self.paths);
                 self.refresh_updates();
                 let watching = self.run.as_ref().is_some_and(|r| r.id == run && !r.hidden);
@@ -1019,6 +1121,7 @@ impl Rustyard {
                 self.keep_visible_picks();
                 self.walk_scanned();
             }
+            Message::HideSuggestions => self.suggestions_hidden = true,
             Message::HideProgram(id) => {
                 self.config.hidden_programs.insert(id);
                 self.keep_visible_picks();
@@ -1166,9 +1269,26 @@ impl Rustyard {
                 );
             }
             Message::PathAdded(r) => {
+                self.path_check = library::PathCheck::Idle;
                 self.path_status = Some(match r {
                     Ok(m) | Err(m) => m,
                 })
+            }
+            Message::CheckPath => {
+                if !matches!(self.path_check, library::PathCheck::Checking(_)) {
+                    let paths = self.paths.clone();
+                    let started = Instant::now();
+                    self.path_check = library::PathCheck::Checking(started);
+                    return work(
+                        move || pathenv::path_report(&paths).map_err(|e| e.to_string()),
+                        move |report| Message::PathChecked(started, report),
+                    );
+                }
+            }
+            Message::PathChecked(started, report) => {
+                if matches!(self.path_check, library::PathCheck::Checking(at) if at == started) {
+                    self.path_check = library::PathCheck::Done(report);
+                }
             }
             Message::SystemTheme(mode) => self.system_dark = Some(mode == Mode::Dark),
             Message::Nothing => {}
@@ -1178,6 +1298,7 @@ impl Rustyard {
             }
             Message::Window(chrome::Op::Close) => return self.leave(Leaving::Close),
             Message::Window(op) => return chrome::apply(op),
+            Message::NativeFrame(installed) => self.native_frame = installed,
             Message::Icons(list) => self.icons.extend(list.into_iter().map(|(url, h)| (url, Some(h)))),
             Message::IconsLoaded => self.icon_loads = self.icon_loads.saturating_sub(1),
         }

@@ -837,7 +837,7 @@ fn sync_with(paths: &Paths, url: &str, current: &Index, get: Get) -> Result<Sync
     };
     let synced =
         Synced::read(paths, url).filter(|s| held.as_ref() == Some(&current.generated_at) && s.is_covered_by(current));
-    let etag = synced.as_ref().map(|s| s.etag.as_str());
+    let etag = synced.as_ref().map(|s| s.etag.as_str()).filter(|tag| !tag.is_empty());
     let mut fetched = get(url, etag)?;
     // EXTERNAL: a mirror may have only the uncompressed file, and then the ETag belongs to that one.
     if let (net::Fetched::NotFound, Some(plain)) = (&fetched, url.strip_suffix(".gz")) {
@@ -849,14 +849,25 @@ fn sync_with(paths: &Paths, url: &str, current: &Index, get: Get) -> Result<Sync
         net::Fetched::Body { bytes, etag } => {
             let bytes = gunzip(&bytes, MAX_INDEX).map_err(|e| Error::new(format!("registry rejected: {e}")))?;
             let index = Index::parse(&bytes).map_err(|e| Error::new(format!("registry rejected: {e}")))?;
-            if held.is_some_and(|h| index.generated_at < h) {
+            if held.as_ref().is_some_and(|h| &index.generated_at < h) {
                 bail!("registry rejected: it is older than the registry already in use");
             }
-            receipts::write_atomic(&cache_file(paths, url), &bytes)?;
-            if let Some(etag) = etag {
-                let generated_at = index.generated_at.clone();
-                Synced { etag, generated_at }.write(paths, url)?;
+            let retire = synced
+                .as_ref()
+                .is_none_or(|s| !s.etag.is_empty() && etag.as_ref() != Some(&s.etag));
+            if retire && synced_file(paths, url).try_exists()? {
+                Synced {
+                    etag: String::new(),
+                    generated_at: held.unwrap_or_default(),
+                }
+                .write(paths, url)?;
             }
+            receipts::write_atomic(&cache_file(paths, url), &bytes)?;
+            Synced {
+                etag: etag.unwrap_or_default(),
+                generated_at: index.generated_at.clone(),
+            }
+            .write(paths, url)?;
             if index.generated_at == current.generated_at && index == *current {
                 return Ok(SyncOutcome::Unchanged);
             }
@@ -1384,6 +1395,43 @@ mod tests {
             let older = dated("2998-01-01T00:00:00Z");
             assert!(rejected_as_older(sync_offline(&paths, url, &older, "b").0), "{url}");
         }
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn an_index_without_an_etag_retires_the_previous_validator() {
+        let dir = crate::archive::tests::temp_dir("registry-no-tag");
+        let paths = Paths::under(dir.clone());
+        let first = dated("2998-01-01T00:00:00Z");
+        let next = dated("2999-01-01T00:00:00Z");
+        assert!(accepted(sync_offline(&paths, OWN, &first, "first").0, &first));
+
+        let untagged = |_: &str, sent: Option<&str>| {
+            assert_eq!(sent, Some("first"));
+            Ok(net::Fetched::Body {
+                bytes: serde_json::to_vec(&next).unwrap(),
+                etag: None,
+            })
+        };
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const SHARE_READ: u32 = 1;
+            let _lock = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(SHARE_READ)
+                .open(synced_file(&paths, OWN))
+                .unwrap();
+            assert!(sync_with(&paths, OWN, &first, &untagged).is_err());
+            assert_eq!(load(&paths, OWN), first);
+        }
+        assert!(accepted(sync_with(&paths, OWN, &first, &untagged), &next));
+        assert_eq!(load(&paths, OWN), next);
+        assert_eq!(Synced::read(&paths, OWN).unwrap().generated_at, next.generated_at);
+        let (outcome, sent) = sync_offline(&paths, OWN, &next, "next");
+        assert_eq!(sent, None);
+        assert!(matches!(outcome, Ok(SyncOutcome::Unchanged)));
+        assert_eq!(sync_offline(&paths, OWN, &next, "next").1.as_deref(), Some("next"));
         std::fs::remove_dir_all(dir).ok();
     }
 
