@@ -1,5 +1,6 @@
 name = "ruspring"
 repository = "https://github.com/mvonline/ruspring"
-alternatives_to = ["spring-cli", "start.spring.io"]
+icon = "https://raw.githubusercontent.com/mvonline/ruspring/HEAD/assets/logo.jpg"
 category = "development"
 binaries = ["ruspring"]
+keywords = ["spring", "spring-boot", "initializr", "java", "kotlin", "maven", "gradle", "generator", "tui", "gui"]
